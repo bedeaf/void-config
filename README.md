@@ -20,6 +20,7 @@ Selected configuration from my ThinkPad T14 Gen 2 Intel: Void Linux, runit, ZFS 
 - Picom uses the GLX backend, VSync and damage tracking with cosmetic effects disabled, and runs with real-time scheduling through rtkit (`--realtime`).
 - Fast boot with a fallback: UEFI starts the kernel straight from the ESP, skipping the ZFSBootMenu kernel, pool scan, countdown and kexec. ZFSBootMenu stays first in BootOrder; each fast boot is a one-shot `BootNext`, re-armed only after the login screen comes up, so a fast boot that panics, hangs or fails in the initramfs is followed by a ZFSBootMenu boot (`fbt`).
 - The initramfs is strict host-only and leaves GPU, USB and input drivers to stage 1, so the pool import no longer waits for the Logitech receiver and the PS/2 TrackPoint to settle.
+- The Intel GPU driver loads in the background at the start of stage 1 (`etc/runit/core-services/01-i915.sh`), so its framebuffer is up before greetd and the greeter no longer waits for it. The login prompt starts 3.2 s after the kernel instead of about 4.2 s. Loading it from `modules-load.d` instead made stage 1 wait about 0.35 s for the module and gave only half of that gain.
 - The greeter (tuigreet) shows `F2 reboot  F3 power off` at the bottom right, like the lock screen, each confirmed by a second press; its text is English while the locale and keymap stay Turkish.
 - The ACPI BIOS errors from the SEN4 sensor are gone: SEN4 reads the discrete GPU's temperature and this model has no dGPU, so `int3403_thermal` is kept away from that one device. SEN1-3 keep their critical trips.
 - `thaw` watches for freezes. It logs X server stalls, kills a compositor that may hold a server grab, and restarts one that stopped painting. A probe hidden by the screen saver, a locker or a window above it is not blamed on the compositor.
@@ -68,6 +69,16 @@ Boot, recorded on 26 November 2026, kernel `6.18.63_1`, firmware `N34ET66W` (1.6
 
 Kernel-side times are process start times from `/proc/<pid>/stat`. The shutdown-to-login figures are logged by `fbt` from a timestamp written in `rc.shutdown` to the start of greetd, so they include shutdown and the about 7.5 s of firmware POST, which no setting changed.
 
+Greeter, recorded on 7 December 2026, kernel `6.18.65_1`, one boot each, times from kernel start:
+
+| Observation | i915 loaded by udev | `modules-load.d` | Background `modprobe` |
+| --- | --- | --- | --- |
+| i915 framebuffer registered | 4.17 s | 2.78 s | 2.51 s |
+| greetd starts | about 2.9 s | 3.53 s | 3.10 s |
+| Greeter starts | about 4.2 s | 3.73 s | 3.18 s |
+
+The framebuffer times come from `dmesg` (`i915drmfb frame buffer device`); the others are process start times. The greeter waits for that framebuffer, so it starts at whichever comes later. With the background load, shutdown to login screen on the fast path was 14.5 s.
+
 ## Use
 
 `home/` mirrors files below your home directory; `etc/` mirrors system configuration; `usr/local/` holds local programs and patches. Read and merge individual files into the matching locations after backing up your originals. There is no bulk installer.
@@ -80,7 +91,8 @@ Kernel-side times are process start times from `/proc/<pid>/stat`. The shutdown-
 - Fast boot (`usr/local/sbin/fbt`, `etc/sv/fastok`, `etc/kernel.d/post-install/60-fastboot`): `fbt install` copies the newest kernel and initramfs to `\EFI\fast` on the ESP and creates a "Void fast" entry behind ZFSBootMenu in BootOrder; enable the `fastok` service and add `/usr/local/sbin/fbt down` to `/etc/rc.shutdown`. The initramfs contains root's shadow line, so mount the ESP with `umask=0077`. The kernel command line, disk and partition in `fbt` are this machine's; change them first. `fbt st` shows the state, `fbt zbm` makes the next boot a ZFSBootMenu boot, and F12 at the firmware logo always reaches it. efibootmgr 18 cannot delete BootNext (`-N` is checked as entry 0001; fixed upstream in 0ca99d4), so `fbt` deletes the efivarfs file itself.
 - `etc/dracut.conf.d/99-zz-fast-boot.conf` resets `add_drivers`, because drivers listed there are installed even when `omit_drivers` names them. The built-in keyboard (atkbd/i8042) and NVMe are compiled into the kernel, so the emergency shell still has a keyboard; USB keyboards do not work there.
 - `etc/modprobe.d/50-sen4-no-dgpu.conf` and `usr/local/libexec/sen4-off` only fit a ThinkPad T14 Gen 2 (Intel) without the MX450. They set `driver_override` on the device whose ACPI path ends in `EC__.SEN4` just before `int3403_thermal` loads.
-- The greeter is tuigreet 0.11.0 (`apognu/tuigreet` 6fb15ff) with `usr/local/src/tuigreet-retro/0001-direct-power-keys.patch`; build notes are in the README next to it. `usr/local/bin/tuigreet-launch` turns the keys on with `TUIGREET_POWER_KEYS=2,3` and only sets `LC_MESSAGES` to English. For the greeter's tty7 to get the console font, `/etc/rc.conf` needs `TTYS=7` (fonts load on tty0..tty$TTYS); this machine uses `FONT=ter-v32n`.
+- The greeter is tuigreet 0.11.0 (`apognu/tuigreet` 6fb15ff) with `usr/local/src/tuigreet-retro/0001-direct-power-keys.patch`; build notes are in the README next to it. `usr/local/bin/tuigreet-launch` turns the keys on with `TUIGREET_POWER_KEYS=2,3` and only sets `LC_MESSAGES` to English. For the greeter's tty7 to get the console font, `/etc/rc.conf` needs `TTYS=7` (fonts load on tty0..tty$TTYS); this machine uses `FONT=ter-v32n`. It waits for the i915 framebuffer (at most 8 s) before it sets that font and the `etc/greetd/tuigreet.vtrgb` palette, because the fbcon takeover resets both.
+- `etc/runit/core-services/01-i915.sh` starts `modprobe i915` in the background before Void's own core services; `etc/modprobe.d/i915-async.conf` lets that modprobe return before the probe finishes. Use the module of your GPU (`xe`, `amdgpu`) or drop both files on a machine whose initramfs already has the GPU driver. Deleting `01-i915.sh` restores the udev load. `etc/udev/rules.d/90-console-font.rules` runs `usr/local/libexec/console-font` to reapply the console font if the framebuffer still arrives after Void's console setup.
 - `ward/`: `doas sh ward/install.sh` installs yara, inotify-tools and suricata, the program, rules and three runit services, takes the first baselines and starts them. Read [its README](ward/README.md) and set `WATCH_DIRS`, `DROP_ZONES` and `EXCLUDE_RE` in `/etc/ward/ward.conf` first: a high-severity match in a drop zone is moved to quarantine.
 - zapret: install it under `/opt/zapret` and run its `blockcheck.sh` to find a strategy for your ISP, then put that one line in `/etc/zapret.opts`. The strategy that works changes with the ISP.
 - `usr/local/sbin/dnscrypt-watchdog` notifies the user with uid 1000 unless `USER_NAME` is set. It renames `95-dnscrypt.conf` to `.disabled` and back.

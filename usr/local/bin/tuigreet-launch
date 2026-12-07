@@ -1,9 +1,25 @@
 #!/bin/sh
 
-# Keep crossterm on the Linux VT color path. The console font comes from
-# rc.conf: FONT is loaded on tty0..tty$TTYS by core-services, and TTYS=7
-# includes this greeter's tty7.
+# Keep crossterm on the Linux VT color path.
 export TERM=linux
+
+# i915 is not in the fast-boot initramfs. /etc/runit/core-services/01-i915.sh
+# loads it in the background early in stage 1, so its framebuffer is normally
+# up before greetd starts and this wait ends at once. If the driver is late,
+# waiting (max 8 s) keeps its fbcon takeover from redrawing the console under
+# the greeter (the screen jumps). Then set the greeter font and palette
+# ourselves, because the takeover can reset them. rc.local sets the same as a
+# fallback.
+i=0
+while [ $i -lt 80 ]; do
+    case "$(cat /sys/class/graphics/fb0/name 2>/dev/null)" in
+        i915drmfb|xedrmfb) break ;;
+    esac
+    sleep 0.1
+    i=$((i + 1))
+done
+setfont ter-v32n 2>/dev/null
+setvtrgb /etc/greetd/tuigreet.vtrgb 2>/dev/null
 
 # English UI; LANG (tr_TR.UTF-8) and the trq keymap stay as they are.
 export LC_MESSAGES=en_US.UTF-8
@@ -14,6 +30,7 @@ export LC_MESSAGES=en_US.UTF-8
 export TUIGREET_POWER_KEYS=2,3
 export TUIGREET_STATUS_SHOW_POWER=false
 
+( sleep 4; setfont -C "$(tty)" ter-v32n ) 2>/dev/null &
 exec /usr/local/bin/tuigreet-retro \
     --no-config \
     --cmd startx \
