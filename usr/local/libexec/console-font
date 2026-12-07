@@ -1,0 +1,14 @@
+#!/bin/sh
+# Reload the rc.conf console font after a framebuffer appears.
+# i915 is not in the initramfs. 01-i915.sh loads it in the background, so
+# i915drmfb can still register after Void's 03-console-setup ran; the new
+# framebuffer resets every VT to 8x16.
+. /etc/rc.conf
+[ -n "$FONT" ] || exit 0
+i=0
+while [ "$i" -le "${TTYS:-12}" ]; do
+    /usr/bin/setfont ${FONT_MAP:+-m $FONT_MAP} ${FONT_UNIMAP:+-u $FONT_UNIMAP} \
+        "$FONT" -C "/dev/tty$i" 2>/dev/null
+    i=$((i + 1))
+done
+exit 0
