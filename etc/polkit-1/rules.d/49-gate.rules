@@ -1,0 +1,18 @@
+// gate: mounting or unlocking a removable drive needs the user's own Linux
+// password. AUTH_SELF_KEEP: polkit keeps the authorization for 5 minutes, but
+// only for the process that typed it (and its siblings on the same terminal),
+// so ~/.local/bin/gate asks once per stick, mounts every partition and
+// remounts read-write after the scan; it revokes the authorization when it
+// ends. Internal disks keep udisks' own rules.
+polkit.addRule(function (action, subject) {
+    var ids = [
+        "org.freedesktop.udisks2.filesystem-mount",
+        "org.freedesktop.udisks2.filesystem-mount-other-seat",
+        "org.freedesktop.udisks2.filesystem-fstab",
+        "org.freedesktop.udisks2.encrypted-unlock",
+        "org.freedesktop.udisks2.encrypted-unlock-other-seat"
+    ];
+    if (ids.indexOf(action.id) >= 0 && subject.user != "root") {
+        return polkit.Result.AUTH_SELF_KEEP;
+    }
+});

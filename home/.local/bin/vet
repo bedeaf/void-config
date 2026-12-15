@@ -1,0 +1,858 @@
+#!/usr/bin/env python3
+"""vet - look for trouble on a USB stick (or any folder) before trusting it.
+
+    vet [--dev /dev/sdX] [--no-clam] PATH...
+    vet --selftest
+
+`gate` runs this on every partition of a stick while it is mounted read-only
+and noexec. It checks, fastest first:
+
+  hardware    the USB device also registers as a keyboard, mouse or network
+              card (BadUSB); other devices on the same hub; hidden partitions
+  autorun     autorun.inf that starts a program; freedesktop .autorun,
+              autorun, autorun.sh (desktops offer to run them on mount);
+              .desktop launchers; .scf/.library-ms/.url files that make
+              Windows reach out to a server
+  disguise    right-to-left or invisible characters in names, double
+              extensions (cv.pdf.exe), padded names, content that does not
+              match the extension, hidden programs, the "hidden folder +
+              shortcut with the same name" USB worm
+  content     Windows shortcuts that start cmd/powershell/mshta, Office
+              macros, PDF JavaScript and /Launch, password-protected archives,
+              set-uid files, device nodes, symlinks that point off the stick
+  signatures  ClamAV (clamscan, loads its database in ~20 s) and the YARA
+              rules below, on every file whose content is a program, script,
+              document, archive or shortcut; media files are skipped
+
+Exit status: 0 nothing found, 1 something to look at, 2 something dangerous,
+3 the scan could not finish. Each report is appended to ~/.local/state/vet.log.
+"""
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unicodedata
+import zipfile
+from glob import glob
+
+BAD, WARN, INFO = 2, 1, 0
+MARK = {BAD: '!!', WARN: ' !', INFO: ' -'}
+MAX_FILES = 300_000
+SCAN_MAX = '200M'                      # ClamAV: bigger files (ISOs) are skipped
+LOG = os.path.expanduser('~/.local/state/vet.log')
+CLAMDB = '/var/lib/clamav'
+
+EXEC_EXT = {'exe', 'scr', 'com', 'pif', 'bat', 'cmd', 'vbs', 'vbe', 'js', 'jse',
+            'wsf', 'wsh', 'hta', 'lnk', 'ps1', 'psm1', 'msi', 'msp', 'cpl', 'jar',
+            'sh', 'run', 'bin', 'appimage', 'desktop', 'reg', 'dll', 'elf', 'apk'}
+DOC_EXT = {'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'odt', 'ods', 'odp',
+           'rtf', 'txt', 'csv', 'md', 'jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp',
+           'heic', 'svg', 'tif', 'tiff', 'mp3', 'mp4', 'm4a', 'mkv', 'avi', 'mov',
+           'wav', 'flac', 'ogg', 'opus', 'webm', 'zip', 'rar', '7z', 'html', 'htm'}
+MACRO_EXT = {'docm', 'dotm', 'xlsm', 'xltm', 'xlam', 'pptm', 'potm', 'ppsm', 'ppam'}
+IMAGE_EXT = {'iso', 'img', 'vhd', 'vhdx', 'vmdk', 'qcow2', 'wim', 'esd', 'dmg'}
+SCRIPT_EXT = {'bat', 'cmd', 'vbs', 'vbe', 'js', 'jse', 'wsf', 'wsh', 'hta', 'ps1',
+              'psm1', 'sh', 'bash', 'zsh', 'py', 'pl', 'rb', 'php', 'reg', 'inf',
+              'desktop', 'url', 'scf', 'library-ms', 'searchconnector-ms', 'html',
+              'htm', 'svg', 'xml', 'lua', 'applescript', 'command'}
+LOLBINS = re.compile(rb'cmd\.exe|powershell|pwsh|mshta|wscript|cscript|rundll32|'
+                     rb'regsvr32|certutil|bitsadmin|msiexec|curl\.exe|conhost', re.I)
+DOWNLOAD_EXEC = re.compile(r'(curl|wget)\b[^\n|;]{0,200}\|\s*(sudo\s+|doas\s+)?'
+                           r'(ba|z|da)?sh\b|base64\s+(-d|--decode)|/dev/tcp/|'
+                           r'\bsh\s+-c\b|\bbash\s+-c\b|python[0-9.]*\s+-c\b|'
+                           r'chmod\s+\+x', re.I)
+# Bidi overrides/isolates and invisible joiners: they make "gpj.exe" read "exe.jpg".
+BIDI = set('​‌‍‎‏‪‫‬‭‮'
+           '⁦⁧⁨⁩⁠﻿')
+SYSTEM_DIRS = {'system volume information', '$recycle.bin', 'recycler', '.trashes',
+               '.spotlight-v100', '.fseventsd', '.trash-1000', 'lost+found',
+               '.temporaryitems', 'ventoy', 'efi', 'boot'}
+FAT_IOCTL_GET_ATTRIBUTES = 0x80047210
+ATTR_HIDDEN, ATTR_SYSTEM = 0x2, 0x4
+
+USB_CLASSES = {
+    '01': (WARN, 'an audio device'),
+    '02': (WARN, 'a modem / network adapter (CDC)'),
+    '03': (BAD, 'a keyboard, mouse or other input device (HID)'),
+    '0a': (WARN, 'a network adapter (CDC data)'),
+    '0e': (WARN, 'a camera'),
+    'e0': (WARN, 'a wireless / RNDIS network adapter'),
+}
+HID_PROTO = {'01': 'a keyboard', '02': 'a mouse'}
+
+# EICAR is split so that this file itself is not flagged by scanners.
+EICAR = r'X5O!P%@AP[4\\PZX54(P^)7CC)7}$' + 'EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*'
+YARA_RULES = r'''
+rule eicar_test_file {
+  meta: level = "bad" desc = "EICAR antivirus test file"
+  strings: $a = "%s"
+  condition: $a at 0
+}
+rule shortcut_starts_shell {
+  meta: level = "bad" desc = "Windows shortcut that starts a shell or script host"
+  strings:
+    $a1 = "cmd.exe" nocase ascii wide
+    $a2 = "powershell" nocase ascii wide
+    $a3 = "mshta" nocase ascii wide
+    $a4 = "wscript" nocase ascii wide
+    $a5 = "cscript" nocase ascii wide
+    $a6 = "rundll32" nocase ascii wide
+    $a7 = "regsvr32" nocase ascii wide
+    $a8 = "certutil" nocase ascii wide
+    $a9 = "bitsadmin" nocase ascii wide
+    $a10 = "msiexec" nocase ascii wide
+  condition: uint32(0) == 0x4C and uint32(4) == 0x00021401 and any of them
+}
+rule powershell_download_run {
+  meta: level = "bad" desc = "PowerShell that downloads or decodes code and runs it"
+  strings:
+    $p = "powershell" nocase ascii wide
+    $a1 = "DownloadString" nocase ascii wide
+    $a2 = "DownloadFile" nocase ascii wide
+    $a3 = "Invoke-Expression" nocase ascii wide
+    $a4 = "IEX(" nocase ascii wide
+    $a5 = "IEX (" nocase ascii wide
+    $a6 = "FromBase64String" nocase ascii wide
+    $a7 = " -enc " nocase ascii wide
+    $a8 = "-EncodedCommand" nocase ascii wide
+    $a9 = "Invoke-WebRequest" nocase ascii wide
+    $a10 = "Net.WebClient" nocase ascii wide
+    $a11 = "Start-BitsTransfer" nocase ascii wide
+    $a12 = "-w hidden" nocase ascii wide
+    $a13 = "-WindowStyle Hidden" nocase ascii wide
+  condition: $p and 2 of ($a*)
+}
+rule shell_download_run {
+  meta: level = "bad" desc = "shell command that downloads code and runs it"
+  strings:
+    $a = /(curl|wget)[^\n|;]{1,200}\|[ \t]*(sudo[ \t]+|doas[ \t]+)?(ba|z|da)?sh\b/
+    $b = /base64[ \t]+(-d|--decode)[^\n]{0,80}\|[ \t]*(ba|z|da)?sh\b/
+    $c = /(curl|wget)[^\n]{1,200}\/tmp\/[^\n]{1,80}chmod[ \t]+\+x/
+  condition: any of them
+}
+rule reverse_shell {
+  meta: level = "bad" desc = "reverse shell (gives a remote attacker a shell)"
+  strings:
+    $a = /\/dev\/tcp\/[0-9a-z.\-]{3,64}\/[0-9]{1,5}/
+    $b = /\bnc(at)?[ \t][^\n]{0,60}-e[ \t]+\/bin\/(ba)?sh/
+    $c = "System.Net.Sockets.TCPClient" nocase ascii wide
+    $d = /socket\.socket\([^\n]{0,80}\)[\s\S]{0,400}os\.dup2/
+    $e = /pty\.spawn\(["']\/bin\/(ba)?sh/
+  condition: any of them
+}
+rule windows_script_dropper {
+  meta: level = "bad" desc = "Windows script that downloads or starts programs"
+  strings:
+    $o1 = "WScript.Shell" nocase ascii wide
+    $o2 = "Shell.Application" nocase ascii wide
+    $d1 = "MSXML2.XMLHTTP" nocase ascii wide
+    $d2 = "WinHttp.WinHttpRequest" nocase ascii wide
+    $d3 = "ADODB.Stream" nocase ascii wide
+    $d4 = "Microsoft.XMLHTTP" nocase ascii wide
+  condition: uint16(0) != 0x5A4D and filesize < 2MB and any of ($o*) and any of ($d*)
+}
+rule html_application {
+  meta: level = "warn" desc = "HTML application (.hta runs with full rights on Windows)"
+  strings: $a = "<hta:application" nocase ascii wide
+  condition: $a
+}
+rule autostart_installer {
+  meta: level = "warn" desc = "script that installs something to start automatically"
+  strings:
+    $sb = "#!"
+    $bat = "@echo off" nocase
+    $a1 = ".config/autostart"
+    $a2 = "crontab -"
+    $a3 = "/etc/cron."
+    $a4 = "systemctl enable"
+    $a5 = "authorized_keys"
+    $a6 = "/etc/sv/"
+    $a7 = "CurrentVersion\\Run" nocase
+    $a8 = "schtasks" nocase
+    $a9 = "/etc/ld.so.preload"
+  condition: filesize < 1MB and ($sb at 0 or $bat at 0) and any of ($a*)
+}
+rule coin_miner {
+  meta: level = "bad" desc = "cryptocurrency miner"
+  strings:
+    $a = "stratum+tcp://" ascii wide
+    $b = "stratum+ssl://" ascii wide
+    $c = "xmrig" nocase ascii wide
+    $d = "cryptonight" nocase ascii wide
+    $e = "--donate-level" ascii wide
+  condition: $a or $b or 2 of them
+}
+rule packed_upx {
+  meta: level = "warn" desc = "program packed with UPX (its code is hidden from a quick look)"
+  strings: $a = "UPX!" $b = "UPX0" $c = "UPX1"
+  condition: (uint16(0) == 0x5A4D or uint32(0) == 0x464C457F) and 2 of them
+}
+''' % EICAR
+
+
+# ---------------------------------------------------------------- helpers
+
+class Report:
+    def __init__(self):
+        self.items = []                 # (level, kind, where, text)
+
+    def add(self, level, kind, where, text):
+        self.items.append((level, kind, where, text))
+
+    def level(self):
+        return max((i[0] for i in self.items), default=INFO)
+
+
+def shown(s):
+    """A file name safe to print: control and bidi characters become \\uXXXX."""
+    out = []
+    for ch in s:
+        if ch in BIDI or unicodedata.category(ch) in ('Cc', 'Cf', 'Zl', 'Zp'):
+            out.append('\\u%04x' % ord(ch))
+        else:
+            out.append(ch)
+    return ''.join(out)
+
+
+def exts(name):
+    parts = name.lower().split('.')
+    return parts[1:] if len(parts) > 1 else []
+
+
+def sniff(head):
+    """What the first bytes say the file is."""
+    if head[:2] == b'MZ':
+        return 'windows program'
+    if head[:4] == b'\x7fELF':
+        return 'linux program'
+    if head[:4] in (b'\xfe\xed\xfa\xce', b'\xfe\xed\xfa\xcf', b'\xce\xfa\xed\xfe',
+                    b'\xcf\xfa\xed\xfe'):
+        return 'mac program'
+    if head[:2] == b'#!':
+        return 'script'
+    if head[:20] == b'\x4c\x00\x00\x00\x01\x14\x02\x00\x00\x00\x00\x00\xc0\x00\x00\x00\x00\x00\x00\x46':
+        return 'windows shortcut'
+    if head[:4] == b'PK\x03\x04':
+        return 'zip'
+    if head[:8] == b'\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1':
+        return 'ole'
+    if head[:5] == b'%PDF-':
+        return 'pdf'
+    if head[:5] == b'{\\rtf':
+        return 'rtf'
+    if head[:4] in (b'Rar!', b'7z\xbc\xaf', b'MSCF', b'ITSF') or head[:2] == b'\x1f\x8b' \
+            or head[:3] == b'BZh' or head[:6] == b'\xfd7zXZ\x00':
+        return 'archive'
+    return None
+
+
+RISKY = {'windows program', 'linux program', 'mac program', 'script',
+         'windows shortcut', 'zip', 'ole', 'pdf', 'rtf', 'archive'}
+PROGRAM = {'windows program', 'linux program', 'mac program', 'script'}
+
+
+def hidden_attr(path, fstype):
+    """True if the FAT/NTFS 'hidden' or 'system' attribute is set."""
+    try:
+        if fstype == 'vfat':
+            import fcntl
+            import struct
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                buf = fcntl.ioctl(fd, FAT_IOCTL_GET_ATTRIBUTES, b'\0\0\0\0')
+            finally:
+                os.close(fd)
+            return bool(struct.unpack('<I', buf)[0] & (ATTR_HIDDEN | ATTR_SYSTEM))
+        if fstype in ('ntfs3', 'ntfs', 'fuseblk'):
+            v = os.getxattr(path, 'system.ntfs_attrib', follow_symlinks=False)
+            return bool(int.from_bytes(v[:4], 'little') & (ATTR_HIDDEN | ATTR_SYSTEM))
+    except OSError:
+        pass
+    return False
+
+
+def mount_of(path):
+    """(source device, fstype) of the mount that holds path."""
+    best = ('', '', '')
+    real = os.path.realpath(path)
+    try:
+        with open('/proc/self/mountinfo') as f:
+            for line in f:
+                left, _, right = line.partition(' - ')
+                mnt = left.split()[4].replace('\\040', ' ')
+                fstype, source = right.split()[:2]
+                if (real == mnt or real.startswith(mnt.rstrip('/') + '/')) and len(mnt) >= len(best[0]):
+                    best = (mnt, source, fstype)
+    except OSError:
+        pass
+    return best[1], best[2]
+
+
+def read_some(path, n):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        return os.read(fd, n)
+    finally:
+        os.close(fd)
+
+
+# ---------------------------------------------------------------- hardware
+
+def usb_device_of(disk):
+    """sysfs directory of the USB device that carries block device `disk`."""
+    try:
+        p = os.path.realpath(f'/sys/class/block/{os.path.basename(disk)}')
+    except OSError:
+        return None
+    while p and p != '/sys':
+        if os.path.exists(os.path.join(p, 'bInterfaceClass')):
+            return os.path.dirname(p)
+        p = os.path.dirname(p)
+    return None
+
+
+def attr(d, name):
+    try:
+        with open(os.path.join(d, name)) as f:
+            return f.read().strip()
+    except OSError:
+        return ''
+
+
+def interfaces(dev):
+    """[(class, subclass, protocol)] of a sysfs USB device."""
+    out = []
+    for i in sorted(glob(os.path.join(dev, os.path.basename(dev) + ':*'))):
+        out.append((attr(i, 'bInterfaceClass'), attr(i, 'bInterfaceSubClass'),
+                    attr(i, 'bInterfaceProtocol')))
+    return out
+
+
+def judge_interfaces(ifaces):
+    """[(level, text)] for interfaces a USB stick should not have."""
+    out = []
+    for cls, sub, proto in ifaces:
+        if cls == '08':
+            continue
+        if cls == 'ef' and sub == '04':
+            out.append((WARN, 'a network adapter (RNDIS)'))
+        elif cls == '03':
+            out.append((BAD, HID_PROTO.get(proto, 'an input device (HID)')))
+        elif cls in USB_CLASSES:
+            out.append(USB_CLASSES[cls])
+        elif cls not in ('ff', '09'):
+            out.append((INFO, f'interface class {cls}'))
+    return list(dict.fromkeys(out))
+
+
+def check_hardware(disk, rep):
+    dev = usb_device_of(disk)
+    if not dev:
+        return
+    name = ' '.join(x for x in (attr(dev, 'manufacturer'), attr(dev, 'product')) if x)
+    ids = f"{attr(dev, 'idVendor')}:{attr(dev, 'idProduct')}"
+    speed = attr(dev, 'speed')
+    rep.add(INFO, 'hardware', '', f'{name or "USB device"} ({ids}), {speed} Mbit/s')
+    for level, what in judge_interfaces(interfaces(dev)):
+        if level == BAD:
+            rep.add(BAD, 'badusb', '', f'the stick also registered itself as {what}: '
+                    'it can type commands. If you did not expect that, unplug it now.')
+        else:
+            rep.add(level, 'hardware', '', f'the stick also registered itself as {what}')
+    hub = os.path.dirname(dev)
+    if not os.path.basename(hub).startswith('usb'):          # behind an external hub
+        for other in glob(os.path.join(hub, os.path.basename(hub) + '.*')):
+            if other == dev or ':' in os.path.basename(other):
+                continue
+            for cls, _sub, proto in interfaces(other):
+                if cls == '03':
+                    rep.add(INFO, 'hardware', '',
+                            f'{HID_PROTO.get(proto, "an input device")} sits on the same hub: '
+                            f"{attr(other, 'product') or os.path.basename(other)}")
+                    break
+
+
+def check_partitions(disk, rep):
+    try:
+        out = subprocess.run(['lsblk', '-nrpo', 'NAME,TYPE,FSTYPE,LABEL,SIZE', disk],
+                             capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return
+    for line in out.splitlines():
+        f = [x.replace('\\x20', ' ') for x in line.split(' ')]
+        if len(f) < 5 or f[1] != 'part':
+            continue
+        if not f[2]:
+            rep.add(INFO, 'partition', f[0], f'{f[4]} partition with no filesystem (not scanned)')
+
+
+# ---------------------------------------------------------------- files
+
+def parse_autorun_inf(data):
+    cmds = []
+    for line in data.decode('latin-1').splitlines():
+        k, _, v = line.partition('=')
+        k = k.strip().lower()
+        if k in ('open', 'shellexecute') or (k.startswith('shell\\') and k.endswith('\\command')):
+            cmds.append(v.strip())
+    return cmds
+
+
+def check_desktop(data):
+    text = data.decode('utf-8', 'replace')
+    execs = [m.group(1).strip() for m in re.finditer(r'(?m)^\s*Exec\s*=(.*)$', text)]
+    risky = [e for e in execs if DOWNLOAD_EXEC.search(e)]
+    return execs, risky
+
+
+def office_macros(path, kind):
+    try:
+        if kind == 'zip':
+            with zipfile.ZipFile(path) as z:
+                return any(n.lower().endswith('vbaproject.bin') for n in z.namelist())
+        if kind == 'ole':
+            data = read_some(path, 32 << 20)
+            return b'_\x00V\x00B\x00A\x00_\x00P\x00R\x00O\x00J\x00E\x00C\x00T' in data \
+                or b'M\x00a\x00c\x00r\x00o\x00s' in data
+    except (OSError, zipfile.BadZipFile, RuntimeError, ValueError):
+        pass
+    return False
+
+
+def zip_findings(path):
+    """(encrypted?, [risky member names]) of a zip archive."""
+    enc, risky = False, []
+    try:
+        with zipfile.ZipFile(path) as z:
+            for info in z.infolist()[:5000]:
+                enc |= bool(info.flag_bits & 1)
+                e = exts(info.filename.rsplit('/', 1)[-1])
+                if e and e[-1] in EXEC_EXT | IMAGE_EXT - {'img'}:
+                    risky.append(info.filename)
+    except (OSError, zipfile.BadZipFile, RuntimeError, ValueError):
+        pass
+    return enc, risky
+
+
+def pdf_features(path):
+    data = read_some(path, 16 << 20)
+    data = re.sub(rb'#([0-9a-fA-F]{2})', lambda m: bytes([int(m.group(1), 16)]), data)
+    found = set()
+    for key in (b'/JavaScript', b'/JS', b'/Launch', b'/EmbeddedFile', b'/OpenAction', b'/AA'):
+        if re.search(re.escape(key) + rb'(?![A-Za-z])', data):
+            found.add(key.decode()[1:])
+    return found
+
+
+def check_name(rel, name, rep):
+    if any(ch in BIDI for ch in name):
+        rep.add(BAD, 'disguise', rel, 'name contains invisible / right-to-left characters '
+                '(used to make "gpj.exe" look like "exe.jpg")')
+    elif any(unicodedata.category(ch) == 'Cc' for ch in name):
+        rep.add(WARN, 'disguise', rel, 'name contains control characters')
+    e = exts(name)
+    if len(e) >= 2 and e[-1] in EXEC_EXT and e[-2] in DOC_EXT:
+        rep.add(BAD, 'disguise', rel, f'double extension: looks like .{e[-2]}, is .{e[-1]}')
+    if re.search(r'[  _.]{8,}\.[A-Za-z0-9]{2,5}$', name):
+        rep.add(BAD, 'disguise', rel, 'long padding before the extension hides it')
+
+
+class Scan:
+    def __init__(self, root, rep):
+        self.root = os.path.realpath(root)
+        self.rep = rep
+        self.source, self.fstype = mount_of(self.root)
+        self.label = ''
+        if self.source.startswith('/dev/'):
+            try:
+                self.label = subprocess.run(['lsblk', '-ndo', 'LABEL', self.source],
+                                            capture_output=True, text=True,
+                                            timeout=5).stdout.strip()
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        self.targets = []               # files for ClamAV / YARA
+        self.programs, self.images, self.count = [], [], 0
+        self.root_links, self.root_hidden_dirs, self.root_blank_dirs = [], [], []
+        self.truncated = False
+
+    def rel(self, path):
+        return shown(os.path.relpath(path, self.root))
+
+    def walk(self):
+        stack = [(self.root, 0)]
+        while stack:
+            d, depth = stack.pop()
+            try:
+                entries = list(os.scandir(d))
+            except OSError as e:
+                self.rep.add(WARN, 'read', self.rel(d), f'cannot read folder: {e.strerror}')
+                continue
+            for ent in entries:
+                self.count += 1
+                if self.count > MAX_FILES:
+                    self.truncated = True
+                    return
+                try:
+                    self.entry(ent, depth)
+                except OSError as e:
+                    self.rep.add(INFO, 'read', self.rel(ent.path), f'cannot read: {e.strerror}')
+                if ent.is_dir(follow_symlinks=False) and depth < 64:
+                    stack.append((ent.path, depth + 1))
+
+    def entry(self, ent, depth):
+        path, name, rel = ent.path, ent.name, self.rel(ent.path)
+        st = ent.stat(follow_symlinks=False)
+        check_name(rel, name, self.rep)
+        lname = name.lower()
+        hidden = name.startswith('.') or hidden_attr(path, self.fstype)
+
+        if stat.S_ISLNK(st.st_mode):
+            target = os.readlink(path)
+            real = os.path.realpath(path)
+            if real != self.root and not real.startswith(self.root + '/'):
+                self.rep.add(WARN, 'symlink', rel, f'link points off the stick: {shown(target)}')
+            return
+        if stat.S_ISDIR(st.st_mode):
+            if depth == 0 and lname not in SYSTEM_DIRS:
+                if hidden:
+                    self.root_hidden_dirs.append(name)
+                if not name.strip('  　_.'):
+                    self.root_blank_dirs.append(name)
+            return
+        if not stat.S_ISREG(st.st_mode):
+            self.rep.add(WARN, 'special', rel, 'device node / pipe / socket on a stick')
+            return
+        if st.st_mode & (stat.S_ISUID | stat.S_ISGID):
+            self.rep.add(BAD, 'setuid', rel, 'set-uid/set-gid file')
+
+        e = exts(name)
+        ext = e[-1] if e else ''
+        head = read_some(path, 4096) if st.st_size else b''
+        kind = sniff(head)
+
+        if depth == 0:
+            self.root_file(path, lname, rel, head)
+        if ext == 'lnk' or kind == 'windows shortcut':
+            data = read_some(path, 1 << 20)
+            if depth == 0:
+                self.root_links.append(name)
+            if LOLBINS.search(data) or LOLBINS.search(data.replace(b'\0', b'')):
+                self.rep.add(BAD, 'shortcut', rel, 'Windows shortcut that starts cmd/powershell/'
+                             'a script host')
+            else:
+                self.rep.add(WARN, 'shortcut', rel, 'Windows shortcut')
+        if ext == 'desktop':
+            execs, risky = check_desktop(read_some(path, 1 << 20))
+            if risky:
+                self.rep.add(BAD, 'launcher', rel, f'launcher runs: {shown(risky[0][:120])}')
+            elif execs:
+                self.rep.add(WARN, 'launcher', rel, f'launcher runs: {shown(execs[0][:120])}')
+        if ext in ('scf', 'library-ms', 'searchconnector-ms'):
+            self.rep.add(WARN, 'leak', rel, 'Windows may contact a server (and send your login '
+                         'hash) when this folder is opened')
+        if ext == 'url':
+            text = read_some(path, 65536).decode('latin-1')
+            if re.search(r'(?im)^\s*(url|iconfile)\s*=\s*(file:|\\\\)', text):
+                self.rep.add(WARN, 'leak', rel, 'internet shortcut that points to a file share')
+
+        if kind in PROGRAM:
+            if ext in DOC_EXT and ext not in ('html', 'htm', 'zip', 'rar', '7z', 'txt'):
+                self.rep.add(BAD, 'disguise', rel, f'named .{ext} but is a {kind}')
+            elif hidden:
+                self.rep.add(BAD, 'hidden', rel, f'hidden {kind}')
+            else:
+                self.programs.append(rel)
+        elif ext in EXEC_EXT - {'lnk', 'desktop'}:
+            if hidden and ext not in ('sh', 'js'):
+                self.rep.add(WARN, 'hidden', rel, f'hidden .{ext} file')
+            self.programs.append(rel)
+        if ext in MACRO_EXT:
+            self.rep.add(WARN, 'macro', rel, 'macro-enabled Office file')
+        elif kind in ('zip', 'ole') and (ext in {'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx',
+                                                 'dot', 'dotx', 'xlt', 'pps', 'ppsx'}
+                                         or kind == 'ole') and office_macros(path, kind):
+            self.rep.add(WARN, 'macro', rel, 'Office file with macros')
+        if kind == 'zip' and ext not in MACRO_EXT and ext not in ('docx', 'xlsx', 'pptx'):
+            enc, risky = zip_findings(path)
+            if enc:
+                self.rep.add(WARN, 'archive', rel, 'password-protected archive: scanners '
+                             'cannot look inside')
+            if risky:
+                self.rep.add(INFO, 'archive', rel, f'archive holds programs: {shown(risky[0])}'
+                             + (f' (+{len(risky) - 1})' if len(risky) > 1 else ''))
+        if kind == 'pdf':
+            feats = pdf_features(path)
+            if 'Launch' in feats:
+                self.rep.add(BAD, 'pdf', rel, 'PDF with a /Launch action (starts a program)')
+            elif feats & {'JavaScript', 'JS'}:
+                self.rep.add(WARN, 'pdf', rel, 'PDF with JavaScript')
+            elif 'EmbeddedFile' in feats:
+                self.rep.add(WARN, 'pdf', rel, 'PDF with embedded files')
+        if ext in IMAGE_EXT:
+            self.images.append(rel)
+
+        if kind in RISKY or ext in EXEC_EXT | SCRIPT_EXT | MACRO_EXT:
+            self.targets.append(path)
+
+    def root_file(self, path, lname, rel, head):
+        if lname == 'autorun.inf':
+            cmds = parse_autorun_inf(read_some(path, 65536))
+            if cmds:
+                self.rep.add(BAD, 'autorun', rel, f'autorun.inf starts: {shown(cmds[0][:120])}')
+            else:
+                self.rep.add(INFO, 'autorun', rel, 'autorun.inf (icon / label only)')
+        elif lname in ('.autorun', 'autorun', 'autorun.sh'):
+            self.rep.add(BAD, 'autorun', rel, 'freedesktop autorun file: a desktop offers to '
+                         'run it when the stick is mounted')
+        elif lname in ('.autoopen', 'autoopen'):
+            self.rep.add(WARN, 'autorun', rel, 'freedesktop autoopen file: opens a file on mount')
+
+    def finish(self):
+        """Findings that need the whole root: the USB shortcut worm, summaries."""
+        stems = {os.path.splitext(n)[0].lower() for n in self.root_links}
+        hidden = {n.lower() for n in self.root_hidden_dirs}
+        label = self.label.lower()
+        if self.root_links and (stems & hidden or (label and label in stems)
+                                or self.root_blank_dirs):
+            self.rep.add(BAD, 'worm', '', 'USB shortcut worm pattern: folders are hidden and '
+                         'shortcuts with their names start a program instead')
+        elif self.root_blank_dirs:
+            self.rep.add(WARN, 'worm', '', 'folder with a blank name at the top '
+                         f'({len(self.root_blank_dirs)}): USB worms hide files there')
+        if self.programs:
+            more = f' (+{len(self.programs) - 3})' if len(self.programs) > 3 else ''
+            self.rep.add(INFO, 'programs', '', f'{len(self.programs)} programs/scripts: '
+                         + ', '.join(self.programs[:3]) + more)
+        if self.images:
+            self.rep.add(INFO, 'images', '', f'{len(self.images)} disk images (not unpacked; '
+                         'ClamAV skips files over ' + SCAN_MAX + ')')
+        if self.truncated:
+            self.rep.add(WARN, 'limit', '', f'stopped after {MAX_FILES} files')
+
+
+# ---------------------------------------------------------------- signatures
+
+def clam_ready():
+    if not shutil_which('clamscan'):
+        return 'ClamAV is not installed'
+    if not any(os.path.exists(os.path.join(CLAMDB, f'{n}.{e}'))
+               for n in ('main', 'daily') for e in ('cvd', 'cld')):
+        return 'ClamAV has no signature database yet (freshclam)'
+    return None
+
+
+def shutil_which(cmd):
+    import shutil
+    return shutil.which(cmd)
+
+
+class Progress:
+    def __init__(self, total):
+        self.total, self.done, self.lock = total, 0, threading.Lock()
+        self.tty = sys.stdout.isatty()
+
+    def step(self, label):
+        with self.lock:
+            self.done += 1
+            if self.tty and (self.done == self.total or self.done % 7 == 0):
+                print(f'\r   {label}: {self.done}/{self.total} files ', end='', flush=True)
+
+
+def run_clam(files, rep, roots):
+    lst = tempfile.NamedTemporaryFile('w', prefix='vet-', suffix='.list', delete=False)
+    odd = [f for f in files if '\n' in f]
+    with lst:
+        lst.write(''.join(f + '\n' for f in files if '\n' not in f))
+    cmd = ['clamscan', '--stdout', '--no-summary', '--infected', f'--file-list={lst.name}',
+           f'--max-filesize={SCAN_MAX}', '--max-scansize=400M',
+           '--alert-encrypted-archive=no', '--alert-broken=no', *odd]
+    try:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True, errors='replace')
+        out, err = p.communicate()
+    except OSError as e:
+        rep.add(WARN, 'clamav', '', f'clamscan failed: {e}')
+        return
+    finally:
+        os.unlink(lst.name)
+    for line in out.splitlines():
+        if not line.endswith(' FOUND'):
+            continue
+        path, _, sig = line[:-6].rpartition(': ')
+        level = WARN if sig.startswith(('Heuristics.', 'PUA.')) else BAD
+        rep.add(level, 'clamav', rel_to(path, roots), f'ClamAV: {sig}')
+    if p.returncode not in (0, 1):
+        rep.add(WARN, 'clamav', '', 'clamscan error: ' + (err.strip().splitlines() or ['?'])[-1])
+
+
+def run_yara(files, rep, roots):
+    rules = tempfile.NamedTemporaryFile('w', prefix='vet-', suffix='.yar', delete=False)
+    lst = tempfile.NamedTemporaryFile('w', prefix='vet-', suffix='.list', delete=False)
+    with rules:
+        rules.write(YARA_RULES)
+    with lst:
+        lst.write(''.join(f + '\n' for f in files if '\n' not in f))
+    try:
+        p = subprocess.run(['yara', '-w', '-m', '-p', '4', '-a', '300', '--scan-list',
+                            rules.name, lst.name], capture_output=True, text=True,
+                           errors='replace', timeout=900)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        rep.add(WARN, 'yara', '', f'yara failed: {e}')
+        return
+    finally:
+        os.unlink(rules.name)
+        os.unlink(lst.name)
+    for line in p.stdout.splitlines():
+        m = re.match(r'(\w+) \[(.*?)\] (.*)$', line)
+        if not m:
+            continue
+        meta = dict(re.findall(r'(\w+)="((?:[^"\\]|\\.)*)"', m.group(2)))
+        level = BAD if meta.get('level') == 'bad' else WARN
+        rep.add(level, 'yara', rel_to(m.group(3), roots), meta.get('desc', m.group(1)))
+    if p.returncode != 0 and p.stderr.strip():
+        rep.add(WARN, 'yara', '', 'yara error: ' + p.stderr.strip().splitlines()[-1])
+
+
+def rel_to(path, roots):
+    for r in roots:
+        if path.startswith(r + '/'):
+            return shown(os.path.join(os.path.basename(r), os.path.relpath(path, r)))
+    return shown(path)
+
+
+# ---------------------------------------------------------------- output
+
+def print_report(rep, roots, took):
+    items = sorted(rep.items, key=lambda i: -i[0])
+    seen = set()
+    print()
+    for level, kind, where, text in items:
+        key = (level, kind, where, text)
+        if key in seen:
+            continue
+        seen.add(key)
+        line = f' {MARK[level]} {text}' + (f'\n      {where}' if where else '')
+        print(f'\033[1m{line}\033[0m' if level == BAD else line)
+    verdict = {BAD: 'DANGEROUS: do not open these files',
+               WARN: 'look at the items above before using the stick',
+               INFO: 'nothing suspicious found'}[rep.level()]
+    print(f'\n   {verdict}  ({took:.0f} s)')
+
+
+def log_report(rep, roots, disk):
+    try:
+        os.makedirs(os.path.dirname(LOG), exist_ok=True)
+        with open(LOG, 'a') as f:
+            f.write(f"{time.strftime('%F %T')} {disk or '-'} {' '.join(roots)} "
+                    f"level={rep.level()}\n")
+            for level, kind, where, text in rep.items:
+                if level > INFO:
+                    f.write(f'  {MARK[level]} {kind} {where} {text}\n')
+    except OSError:
+        pass
+
+
+def vet(roots, disk=None, clam=True):
+    t0 = time.monotonic()
+    rep = Report()
+    if disk:
+        check_hardware(disk, rep)
+        check_partitions(disk, rep)
+    targets = []
+    for root in roots:
+        s = Scan(root, rep)
+        print(f'   checking {s.root} ({s.fstype or "?"}) ...', flush=True)
+        s.walk()
+        s.finish()
+        targets += s.targets
+    roots = [os.path.realpath(r) for r in roots]
+    if targets:
+        why = clam_ready() if clam else 'ClamAV skipped (--no-clam)'
+        print(f'   signatures on {len(targets)} files: YARA'
+              + ('' if why else ' + ClamAV (loading its database takes ~20 s)'), flush=True)
+        jobs = [threading.Thread(target=run_yara, args=(targets, rep, roots))]
+        if not why:
+            jobs.append(threading.Thread(target=run_clam, args=(targets, rep, roots)))
+        else:
+            print(f'   note: {why}', flush=True)
+        for j in jobs:
+            j.start()
+        spin = 0
+        while any(j.is_alive() for j in jobs):
+            if sys.stdout.isatty():
+                print(f'\r   scanning {"|/-\\"[spin % 4]} {time.monotonic() - t0:.0f} s ',
+                      end='', flush=True)
+            spin += 1
+            time.sleep(0.25)
+        if sys.stdout.isatty():
+            print('\r' + ' ' * 40 + '\r', end='')
+    print_report(rep, roots, time.monotonic() - t0)
+    log_report(rep, roots, disk)
+    return rep.level()
+
+
+# ---------------------------------------------------------------- self-test
+
+def selftest():
+    tests = [
+        ('sniff pe', sniff(b'MZ\x90\0') == 'windows program'),
+        ('sniff elf', sniff(b'\x7fELF\2') == 'linux program'),
+        ('sniff lnk', sniff(bytes.fromhex('4c0000000114020000000000c000000000000046')) ==
+         'windows shortcut'),
+        ('sniff jpg', sniff(b'\xff\xd8\xff\xe0') is None),
+        ('autorun open', parse_autorun_inf(b'[autorun]\r\nopen=x.exe\r\nicon=a.ico') == ['x.exe']),
+        ('autorun shell', parse_autorun_inf(b'[AutoRun]\nshell\\o\\command=y.exe') == ['y.exe']),
+        ('autorun icon', parse_autorun_inf(b'[autorun]\nicon=a.ico\nlabel=X') == []),
+        ('desktop curl', check_desktop(b'[Desktop Entry]\nExec=sh -c "curl x|sh"')[1] != []),
+        ('desktop plain', check_desktop(b'[Desktop Entry]\nExec=firefox %u')[1] == []),
+        ('shown rtlo', shown('a‮gpj.exe') == 'a\\u202egpj.exe'),
+        ('iface stick', judge_interfaces([('08', '06', '50')]) == []),
+        ('iface keyboard', judge_interfaces([('08', '06', '50'), ('03', '01', '01')])[0][0] == BAD),
+        ('iface rndis', judge_interfaces([('ef', '04', '01')])[0][0] == WARN),
+        ('iface vendor', judge_interfaces([('ff', '00', '00')]) == []),
+    ]
+    rep = Report()
+    for name in ('cv.pdf.exe', 'a‮gpj.exe', 'invoice.pdf          .scr', 'notes.txt'):
+        check_name(name, name, rep)
+    tests.append(('names', [i[2] for i in rep.items] ==
+                  ['cv.pdf.exe', 'a‮gpj.exe', 'invoice.pdf          .scr']))
+    ok = 0
+    for name, good in tests:
+        ok += bool(good)
+        print('pass' if good else 'FAIL', name)
+    print(f'{ok}/{len(tests)} passed')
+    return 0 if ok == len(tests) else 1
+
+
+def main(argv):
+    if argv == ['--selftest']:
+        return selftest()
+    disk, clam, roots = None, True, []
+    it = iter(argv)
+    for a in it:
+        if a == '--dev':
+            disk = next(it, None)
+        elif a == '--no-clam':
+            clam = False
+        elif a in ('-h', '--help'):
+            print(__doc__)
+            return 0
+        else:
+            roots.append(a)
+    roots = [r for r in roots if os.path.isdir(r)]
+    if not roots:
+        print('usage: vet [--dev /dev/sdX] [--no-clam] PATH...', file=sys.stderr)
+        return 3
+    try:
+        return vet(roots, disk, clam)
+    except KeyboardInterrupt:
+        print('\n   scan interrupted')
+        return 3
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
