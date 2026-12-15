@@ -1,0 +1,4 @@
+# Reapply the console font once the real framebuffer (i915drmfb) exists.
+# dracut copies this rule into the initramfs without the script; the TEST
+# skips it there instead of logging "failed to execute" for efifb.
+ACTION=="add", SUBSYSTEM=="graphics", KERNEL=="fb[0-9]*", TEST=="/usr/local/libexec/console-font", RUN+="/usr/local/libexec/console-font"
