@@ -14,7 +14,7 @@ xset s 300 300 +dpms s blank
 xset dpms 0 0 300
 xsetroot -solid '#000000'
 command -v xsettingsd >/dev/null && xsettingsd &
-command -v nm-applet >/dev/null && nm-applet &
+command -v tray >/dev/null && tray &
 command -v xss-lock >/dev/null && xss-lock --transfer-sleep-lock -- i3lock -n -c 000000 &
 command -v slstatus >/dev/null && slstatus &
 picom --daemon --realtime
