@@ -1,16 +1,35 @@
 #!/bin/sh
-# zapret nfqws: DPI desync for outgoing TCP 80/443 (first packets only).
+# zapret nfqws: DPI desync ONLY for blocked hosts. Everything else passes untouched.
+#   /etc/zapret.hosts        hand-kept list of blocked domains (subdomains included)
+#   /var/lib/zapret/auto.hosts  learned automatically: a host is added after 3 failed
+#                            TLS/HTTP attempts in 60 s (RST, redirect or retransmits)
+#   /etc/zapret.exclude      never touched, never learned
+#   /etc/zapret.opts         first line = desync strategy (rerun blockcheck on ISP change)
 exec 2>&1
 OPTS=$(head -n1 /etc/zapret.opts 2>/dev/null)
 [ -n "$OPTS" ] || OPTS="--dpi-desync=multisplit --dpi-desync-split-pos=2"
+AUTO=/var/lib/zapret/auto.hosts
+mkdir -p /var/lib/zapret
+touch "$AUTO" /etc/zapret.hosts /etc/zapret.exclude
+# nfqws drops root to this uid and appends learned hosts to $AUTO
+chown 2147483647:2147483647 /var/lib/zapret "$AUTO"
 nft delete table inet zapret 2>/dev/null
-nft -f - <<NFT
+nft -f - <<NFT || { sleep 5; exit 1; }
 table inet zapret {
   chain out {
     type filter hook postrouting priority mangle; policy accept;
     meta mark & 0x40000000 != 0 return
-    tcp dport {80,443} ct original packets 1-6 queue flags bypass to 200
+    tcp dport {80,443} ct original packets 1-9 queue flags bypass to 200
+  }
+  chain in {
+    type filter hook prerouting priority filter; policy accept;
+    tcp sport {80,443} ct reply packets 1-3 queue flags bypass to 200
   }
 }
 NFT
-exec /opt/zapret/nfq/nfqws --qnum=200 --dpi-desync-fwmark=0x40000000 $OPTS
+exec /opt/zapret/nfq/nfqws --qnum=200 --dpi-desync-fwmark=0x40000000 \
+	--filter-tcp=80,443 \
+	--hostlist=/etc/zapret.hosts \
+	--hostlist-exclude=/etc/zapret.exclude \
+	--hostlist-auto="$AUTO" \
+	$OPTS

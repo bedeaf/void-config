@@ -1,0 +1,19 @@
+# fwall: drop inbound connections that nobody here asked for.
+# Replies to our own traffic, loopback, tap* (the wire project), ICMP errors and DHCP pass.
+# This is its own table, so zapret and ward keep theirs.
+# To open a port, add a line such as `tcp dport 8000 accept` and run `sv restart fwall`.
+destroy table inet fwall
+table inet fwall {
+	chain in {
+		type filter hook input priority filter; policy drop;
+		ct state invalid drop
+		ct state established,related accept
+		iif lo accept
+		iifname "tap*" accept
+		icmp type echo-request drop
+		icmpv6 type echo-request drop
+		meta l4proto { icmp, ipv6-icmp } accept
+		udp sport 67 udp dport 68 accept
+		udp sport 547 udp dport 546 accept
+	}
+}

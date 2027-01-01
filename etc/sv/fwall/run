@@ -1,0 +1,5 @@
+#!/bin/sh
+# Inbound firewall; the rules are in /etc/fwall.nft. Turn it off with `sv down fwall`.
+exec 2>&1
+nft -f /etc/fwall.nft || { sleep 10; exit 1; }
+exec chpst -b fwall pause

@@ -1,0 +1,5 @@
+#!/bin/sh
+# thinkfan with spike damping; config /etc/thinkfan.conf.
+# The packaged /etc/sv/thinkfan is not used.
+exec 2>&1
+exec thinkfan -n -b-5 -c /etc/thinkfan.conf

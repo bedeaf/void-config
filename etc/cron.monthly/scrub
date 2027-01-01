@@ -1,0 +1,6 @@
+#!/bin/sh
+# Read every block of every pool and check it against its checksum.
+# Result: zpool status. vigil warns when it is old or found errors.
+for pool in $(zpool list -H -o name); do
+	zpool status "$pool" | grep -q 'scrub in progress' || zpool scrub "$pool"
+done
