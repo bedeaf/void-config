@@ -1,0 +1,10 @@
+#!/bin/sh
+# Save the health report of every NVMe disk where vigil can read it.
+mkdir -p /var/lib/smart
+for dev in /dev/nvme[0-9]; do
+	[ -e "$dev" ] || continue
+	out=/var/lib/smart/${dev##*/}.json
+	# The exit code is a bit mask about the disk, not about this command.
+	smartctl -j -H -A "$dev" > "$out.new" || true
+	mv "$out.new" "$out"
+done

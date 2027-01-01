@@ -21,11 +21,12 @@ Selected configuration from my ThinkPad T14 Gen 2 Intel: Void Linux, runit, ZFS 
   `etc/polkit-1/rules.d/49-gate.rules` makes the password mandatory for every removable mount. No other program can mount a stick without it.
 - zapret's `nfqws` replaces SpoofDPI: only the first packets of each HTTP/HTTPS connection go to userspace (`etc/sv/zapret`); the desync strategy is one line in `etc/zapret.opts`.
 - `dnscrypt-watchdog` switches NetworkManager to the DHCP resolvers when DNSCrypt stops answering and back when it recovers. It probes once a minute while healthy and every 5 s after a failure (it was every 3 s, which kept the Wi-Fi radio awake).
-- TLP keeps the battery limits low and gives full performance with turbo boost on mains power; thinkfan provides a hardware-specific fan curve.
+- zapret acts only on blocked hosts: those in `/etc/zapret.hosts` and those it learns after three failed attempts in a minute. All other traffic passes unchanged.
+- TLP keeps the battery limits low and gives full performance with turbo boost on mains power. thinkfan runs as its own service (`etc/sv/fan`), finds its sensors by driver name, and keeps the fan off below 55 °C.
 - dnscrypt-proxy uses four large no-log, unfiltered resolvers instead of every matching server; cold lookups are about 2.5 times faster.
 - LibreWolf keeps its privacy defaults but resolves and connects ahead of the click (DNS prefetch through the local resolver, speculative connections, TLS 0-RTT) through `home/.librewolf/librewolf.overrides.cfg`.
 - Memory: idle use went from 8.2 GB to 2.7 GB without a hard limit (LibreWolf and one Claude Code session of about 0.4 GB open; 3.4 GB with two sessions). The ZFS ARC is capped at 1 GB (`etc/modprobe.d/zfs.conf`), zram compresses with zstd and may grow to half of RAM (`etc/sv/zramen/conf`), and the kernel swaps idle pages to zram early and reads them back one page at a time (`etc/sysctl.d/60-memory.conf`). LibreWolf runs fewer content processes, unloads idle tabs under memory pressure and caps its RAM and image caches.
-- Picom uses the GLX backend, VSync and damage tracking with cosmetic effects disabled, and runs with real-time scheduling through rtkit (`--realtime`).
+- Picom uses the GLX backend, VSync and damage tracking, and runs with real-time scheduling through rtkit (`--realtime`). The only effects are short ones: windows open and close in 0.24 s or less, notifications slide in, and windows slide 160 px on a tag change.
 - Fast boot with a fallback: UEFI starts the kernel straight from the ESP, skipping the ZFSBootMenu kernel, pool scan, countdown and kexec. ZFSBootMenu stays first in BootOrder; each fast boot is a one-shot `BootNext`, re-armed only after the login screen comes up, so a fast boot that panics, hangs or fails in the initramfs is followed by a ZFSBootMenu boot (`fbt`).
 - The initramfs is strict host-only and leaves GPU, USB and input drivers to stage 1, so the pool import no longer waits for the Logitech receiver and the PS/2 TrackPoint to settle.
 - The Intel GPU driver loads in the background at the start of stage 1 (`etc/runit/core-services/01-i915.sh`), so its framebuffer is up before greetd and the greeter no longer waits for it. The login prompt starts 3.2 s after the kernel instead of about 4.2 s. Loading it from `modules-load.d` instead made stage 1 wait about 0.35 s for the module and gave only half of that gain.
@@ -33,6 +34,9 @@ Selected configuration from my ThinkPad T14 Gen 2 Intel: Void Linux, runit, ZFS 
 - The greeter (tuigreet) shows `F2 reboot  F3 power off` at the bottom right, like the lock screen, each confirmed by a second press; its text is English while the locale and keymap stay Turkish.
 - The ACPI BIOS errors from the SEN4 sensor are gone: SEN4 reads the discrete GPU's temperature and this model has no dGPU, so `int3403_thermal` is kept away from that one device. SEN1-3 keep their critical trips.
 - `thaw` watches for freezes. It logs X server stalls, kills a compositor that may hold a server grab, and restarts one that stopped painting. A probe hidden by the screen saver, a locker or a window above it is not blamed on the compositor.
+- ZFS snapshots of the system and home (`usr/local/sbin/snap`): hourly, daily, weekly and before package changes, with old ones removed by count. A monthly scrub and a daily SMART report watch the disk.
+- `etc/fwall.nft` drops every inbound connection that is not a reply, and `etc/sysctl.d/62-harden.conf` ignores ICMP redirects and limits SysRq.
+- OBS records 1080p60 through VAAPI with about half the CPU time: `mic-filters.lua` stops the noise suppression filter while the microphone is muted. Recording has three shortcuts on one key, and the theme is black and gray.
 - dwm, slstatus, urxvt and Neovim share the [batman](https://github.com/bedeaf/batman) palette: sixteen distinct grays on black, derived from eyes.nvim.
 
 ### Measurements
@@ -54,6 +58,17 @@ Picom, recorded on 26 November 2026 (Intel Iris Xe, modesetting without TearFree
 | GLX, `--realtime` | 100% | 0 | 17 |
 
 Late frames are picom's own "render did not complete during vblank" debug messages over two runs each. With the XRender backend every frame was also a flip, but its present call blocks picom's event loop until the vblank, so the same count is not available. Under that load Xorg used about 17% less CPU with GLX than with XRender, and picom used more. These are single-session measurements, not a controlled benchmark.
+
+OBS 32.2.2, recorded on 1 January 2027 on mains power: full-screen XSHM capture at 1080p60, VAAPI H.264 at CQP 20, microphone muted, window in the tray. CPU time of the OBS process over 10 s, multiplied by the mean core clock, because the clock changes with load:
+
+| Configuration | Mcycles/s | Runs |
+| --- | --- | --- |
+| RNNoise on the muted microphone (before) | 485–557 | 3 |
+| Speex instead of RNNoise | 341–357 | 2 |
+| `mic-filters.lua`: filter off while muted (now) | 273–279 | 2 |
+| No filter, 30 fps | 208 | 1 |
+
+OBS runs audio filters on muted sources too. Memory did not change: about 100 MB (PSS) in every configuration. Xorg's share was about the same in all of them.
 
 DNS, recorded on 26 November 2026 on a link with about 78 ms round trip to public anycast resolvers. Cold lookups of 20 names not queried before, through a fresh dnscrypt-proxy instance each time:
 
@@ -105,6 +120,9 @@ The stage 1 spans come from a temporary core service that copied each `msg` line
 
 - Build [dwm](https://github.com/bedeaf/dwm) separately. `cd slstatus && make` builds the companion status monitor; `sudo make install` installs it. `cd thaw && make install` puts `thaw` in `~/.local/bin`; it logs to `~/.local/state/thaw/thaw.log`. All need X11 development headers; thaw also needs the XRes and xcb-screensaver headers.
 - The small `home/.xinitrc` starts the public desktop components. It omits private app helpers; GTK uses Adwaita defaults and the custom urxvt drag-scroll extension is omitted. Install the programs it invokes before using it with `startx`.
+- OBS: close it, copy `home/.config/obs-studio/` to `~/.config/obs-studio/`, and replace the placeholder path with `sed -i "s#/home/USER#$HOME#g" ~/.config/obs-studio/basic/profiles/*/basic.ini ~/.config/obs-studio/basic/scenes/*.json`. Recordings go to `~/Medya`; change `RecFilePath` for another folder. F12 starts and stops recording, Shift+F12 pauses and resumes, Ctrl+F12 mutes and unmutes the microphone. They work from any window while OBS is open, and the focused program gets the key too. `recordEncoder.json` names the GPU by its PCI path (`0000:00:02.0`, Intel). To use only the script, add `mic-filters.lua` under Tools → Scripts; it turns every filter of a microphone back on when you unmute it, also one you had turned off by hand.
+- The tag-change slide in `picom.conf` needs a dwm that sets the `_DWM_SLIDE` window property (1 from the right, 2 from the left). Without it, tag changes are instant.
+- `usr/local/sbin/snap` expects the datasets `zroot/ROOT/void` and `zroot/home`; change `SYS` and `HOM` for yours. The jobs in `etc/cron.*` need a cron daemon that runs those directories.
 - `home/.librewolf/librewolf.overrides.cfg` is read by LibreWolf when the profile lives under `~/.librewolf`; profiles in the XDG location read `~/.config/librewolf/librewolf/librewolf.overrides.cfg`. `librewolf.cfg` forces some of these preferences on every start, so `user.js` cannot change them. Remove a line to restore the LibreWolf value; the 0-RTT lines trade replay protection of early data for one round trip.
 - `etc/dnscrypt-proxy/dnscrypt-proxy-settings.toml` is a settings excerpt: merge its top-level values into your packaged `dnscrypt-proxy.toml`, before any table headers. Keep the packaged `[sources]` tables and their public signature-verification keys. Do not replace the full configuration with this excerpt. DNSCrypt listens on `127.0.0.1:53`. Enable its packaged runit service before adopting the NetworkManager DNS override. Public resolver lists remain managed by DNSCrypt. This snapshot has no anonymized-DNS routes configured; encrypted DNS alone does not imply anonymity.
 - `etc/sv/host-privacy/run` loads only `etc/nftables/host-privacy.nft`. It drops new inbound connections, including SSH, and some discovery traffic. Add exceptions you need before enabling the service. Keep another way to access the machine when changing firewall rules.
@@ -128,6 +146,7 @@ The stage 1 spans come from a temporary core service that copied each `msg` line
   - With the rule installed, file managers and other udisks clients can no longer mount sticks: there is no graphical polkit agent, so only `gate` can. Remove the rule to restore the old behaviour.
 - zapret: install it under `/opt/zapret` and run its `blockcheck.sh` to find a strategy for your ISP, then put that one line in `/etc/zapret.opts`. The strategy that works changes with the ISP.
 - `usr/local/sbin/dnscrypt-watchdog` notifies the user with uid 1000 unless `USER_NAME` is set. It renames `95-dnscrypt.conf` to `.disabled` and back.
+- List the domains zapret should handle in `/etc/zapret.hosts`, one per line; subdomains are included. Learned hosts go to `/var/lib/zapret/auto.hosts`, and `/etc/zapret.exclude` is never touched.
 - `etc/modprobe.d/zfs.conf` reaches the ZFS module only from the initramfs, so it applies after the next rebuild. To apply it without a rebuild, `/etc/rc.local` also runs `echo 1073741824 > /sys/module/zfs/parameters/zfs_arc_max`. The ARC still gives memory back under pressure; the cap only stops it from growing past 1 GB. `vm.swappiness = 150` only suits swap on zram: on a disk it would push working pages out to slow storage.
 - TLP, thinkfan, dracut and module restrictions are laptop-specific examples. Adjust sensor paths, storage drivers, charge settings and disabled modules before applying them. The module list disables USB audio and Thunderbolt. Rebuild the appropriate initramfs only after checking its boot requirements.
 

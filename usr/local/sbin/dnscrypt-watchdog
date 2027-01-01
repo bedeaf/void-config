@@ -10,9 +10,14 @@ DISABLED="/etc/NetworkManager/conf.d/95-dnscrypt.conf.disabled"
 INTERVAL_OK=60
 INTERVAL_BAD=5
 FAIL_LIMIT=2
+# The fallback starts at once, but the user hears about it only if it lasts this
+# many seconds: at boot the network is not up yet and it recovers by itself.
+NOTIFY_AFTER=60
 
 fails=0
 state="unknown"
+fallback_since=0
+notified=0
 
 proc_env() {
     pid="$1"
@@ -96,13 +101,14 @@ while :; do
         if [ "$state" != "dnscrypt" ]; then
             enable_dnscrypt
 
-            if [ "$state" = "fallback" ]; then
+            if [ "$notified" = 1 ]; then
                 notify_user normal \
                     "DNSCrypt geri geldi" \
                     "Şifreli DNS yeniden etkinleştirildi: 127.0.0.1"
             fi
 
             state="dnscrypt"
+            notified=0
         fi
     else
         fails=$((fails + 1))
@@ -111,12 +117,16 @@ while :; do
            [ "$state" != "fallback" ]; then
 
             enable_fallback
+            state="fallback"
+            fallback_since=$(date +%s)
+        fi
 
+        if [ "$state" = "fallback" ] && [ "$notified" = 0 ] &&
+           [ $(($(date +%s) - fallback_since)) -ge "$NOTIFY_AFTER" ]; then
             notify_user critical \
                 "DNSCrypt devre dışı" \
                 "NetworkManager'ın DHCP DNS sunucusuna geçildi."
-
-            state="fallback"
+            notified=1
         fi
     fi
 

@@ -1,0 +1,155 @@
+@OBSThemeMeta {
+    name: 'Linkola';
+    id: 'com.linkola.Yami.Black';
+    extends: 'com.obsproject.Yami';
+    author: 'bedeaf';
+    dark: 'true';
+}
+
+/* Black and gray only, square corners. Matches Linkola-Black (GTK) and
+ * linkola-black (qt6ct). Every colour family of Yami is mapped to a gray. */
+@OBSThemeVars {
+    --grey1: #383838;
+    --grey2: #303030;
+    --grey3: #242424;
+    --grey4: #181818;
+    --grey5: #121212;
+    --grey6: #0a0a0a;
+    --grey7: #050505;
+    --grey8: #000000;
+
+    --white1: #e0e0e0;
+    --white2: #d5d5d5;
+    --white3: #c0c0c0;
+    --white4: #a0a0a0;
+    --white5: #888888;
+
+    --blue1: #a0a0a0;
+    --blue2: #808080;
+    --blue3: #3a3a3a;
+    --blue4: #2c2c2c;
+    --blue5: #202020;
+    --blue6: #141414;
+
+    --red1: #e0e0e0;
+    --red2: #e0e0e0;
+    --red3: #c0c0c0;
+    --red4: #707070;
+    --red5: #484848;
+    --red6: #202020;
+
+    --yellow1: #c0c0c0;
+    --yellow2: #b0b0b0;
+    --yellow3: #a8a8a8;
+    --yellow4: #585858;
+    --yellow5: #343434;
+    --yellow6: #1c1c1c;
+
+    --green1: #a0a0a0;
+    --green2: #808080;
+    --green3: #707070;
+    --green4: #383838;
+    --green5: #222222;
+    --green6: #141414;
+
+    --purple1: #888888;
+    --purple2: #707070;
+    --purple3: #505050;
+    --purple4: #383838;
+    --purple5: #282828;
+    --purple6: #141414;
+
+    --bg_preview: #000000;
+    --primary_light: #4a4a4a;
+    --text_disabled: #686868;
+    --text_inactive: #e0e0e0;
+    --separator_hover: #808080;
+
+    --border_color: #202020;
+    --border_radius: 0px;
+    --border_radius_small: 0px;
+    --border_radius_large: 0px;
+
+    --input_bg: #141414;
+    --input_bg_hover: #1c1c1c;
+    --input_bg_focus: #0a0a0a;
+    --input_border: #282828;
+    --input_border_hover: #484848;
+    --input_border_focus: #808080;
+    --button_border: #282828;
+    --button_border_hover: #585858;
+    --button_border_focus: #808080;
+    --list_item_bg_hover: #242424;
+    --scrollbar_size: 10px;
+    --scrollbar_handle: #303030;
+    --scrollbar_hover: #505050;
+    --scrollbar_down: #707070;
+}
+
+QDockWidget {
+    font-weight: normal;
+}
+
+QDockWidget::title {
+    background-color: var(--bg_window);
+    border-bottom: 1px solid var(--border_color);
+}
+
+QGroupBox,
+QSlider::groove,
+QSlider::sub-page,
+QSlider::add-page,
+QSlider::handle {
+    border-radius: 0px;
+}
+
+QSlider::handle:horizontal {
+    width: 8px;
+}
+
+QSlider::handle:vertical {
+    height: 8px;
+}
+
+QSlider::handle:hover,
+QSlider::handle:pressed {
+    background-color: #ffffff;
+}
+
+/* A running output is the one bright thing in the window. */
+#streamButton:!hover:!pressed.state-active,
+#recordButton:!hover:!pressed.state-active,
+#pauseRecordButton:!hover:!pressed.state-active,
+#replayBufferButton:!hover:!pressed.state-active,
+#virtualCamButton:!hover:!pressed.state-active {
+    background: #d5d5d5;
+    color: #000000;
+}
+
+VolumeMeter {
+    color: #888888;
+}
+
+QWidget,
+QLabel,
+QPushButton,
+QMenu,
+QMenuBar,
+QDockWidget {
+    font-family: 'Luciole';
+}
+
+/* Recording only: the streaming and studio mode buttons are folded away.
+ * Delete this block to get them back. */
+#controlsFrame #streamButton,
+#controlsFrame #modeSwitch {
+    height: 0px;
+    min-height: 0px;
+    max-height: 0px;
+    margin: 0px;
+    padding: 0px;
+    border: none;
+    font-size: 1px;
+    color: transparent;
+    background: transparent;
+}

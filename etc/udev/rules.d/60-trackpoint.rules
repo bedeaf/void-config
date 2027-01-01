@@ -1,0 +1,2 @@
+# TrackPoint reports 200 times a second (PS/2 maximum; the kernel default is 100).
+ACTION=="add|bind", SUBSYSTEM=="serio", ATTR{protocol}=="TPPS/2", ATTR{rate}="200"

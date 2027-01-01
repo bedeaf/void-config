@@ -1,0 +1,39 @@
+#!/bin/sh
+# snap - ZFS snapshots of the system (zroot/ROOT/void) and home (zroot/home).
+#
+#   snap pre                      system snapshot before a package change; xget runs it
+#   snap auto hourly|daily|weekly timed snapshots; snooze runs them from /etc/cron.*
+#   snap ls                       list every snapshot with its size
+#
+# What is kept:  pre: system 10 | hourly: home 24 | daily: system 7, home 14 | weekly: system 4, home 8
+# Older snapshots of the same kind are destroyed. Snapshots made by hand are never touched.
+#
+# Undo a bad update: F12 at the Lenovo logo -> ZFSBootMenu -> zroot/ROOT/void -> snapshots.
+# Get one file back: copy it out of /home/.zfs/snapshot/<name>/<user>/... (read-only).
+set -eu
+SYS=zroot/ROOT/void
+HOM=zroot/home
+now=$(date +%Y-%m-%d-%H%M%S)
+
+take() { # take DATASET KIND KEEP
+	zfs list -H -o name "$1" >/dev/null 2>&1 || return 0
+	# home is not live until the boot-time move has put it on /home
+	[ "$1" = "$HOM" ] && [ "$(zfs get -H -o value mountpoint "$1")" != /home ] && return 0
+	zfs snapshot "$1@$2-$now"
+	zfs list -H -t snapshot -o name -s creation -d 1 "$1" | grep "@$2-" | head -n -"$3" |
+		while read -r s; do zfs destroy "$s" || true; done
+}
+
+case ${1:-} in
+pre) take $SYS pre 10 ;;
+auto)
+	case ${2:-} in
+	hourly) take $HOM hourly 24 ;;
+	daily) take $SYS daily 7; take $HOM daily 14 ;;
+	weekly) take $SYS weekly 4; take $HOM weekly 8 ;;
+	*) echo "usage: snap auto hourly|daily|weekly" >&2; exit 2 ;;
+	esac
+	;;
+ls) zfs list -t snapshot -o name,used,creation -s creation ;;
+*) sed -n 's/^#   //p' "$0" >&2; exit 2 ;;
+esac
