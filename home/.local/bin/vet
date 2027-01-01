@@ -44,7 +44,7 @@ MARK = {BAD: '!!', WARN: ' !', INFO: ' -'}
 MAX_FILES = 300_000
 SCAN_MAX = '200M'                      # ClamAV: bigger files (ISOs) are skipped
 LOG = os.path.expanduser('~/.local/state/vet.log')
-CLAMDB = '/var/lib/clamav'
+CLAMDB = '/var/lib/_clamav'
 
 EXEC_EXT = {'exe', 'scr', 'com', 'pif', 'bat', 'cmd', 'vbs', 'vbe', 'js', 'jse',
             'wsf', 'wsh', 'hta', 'lnk', 'ps1', 'psm1', 'msi', 'msp', 'cpl', 'jar',
