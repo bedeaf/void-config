@@ -54,14 +54,14 @@
         "hotkeys": {
             "libobs.mute": [
                 {
-                    "control": true,
-                    "key": "OBS_KEY_F12"
+                    "command": true,
+                    "key": "OBS_KEY_PRINT"
                 }
             ],
             "libobs.unmute": [
                 {
-                    "control": true,
-                    "key": "OBS_KEY_F12"
+                    "command": true,
+                    "key": "OBS_KEY_PRINT"
                 }
             ],
             "libobs.push-to-mute": [],
