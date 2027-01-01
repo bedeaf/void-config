@@ -1,4 +1,4 @@
-Xcursor.theme: Hackneyed-Dark
+Xcursor.theme: retrosmart-vector-xcursor-white-color
 Xcursor.size: 24
 URxvt.termName: rxvt-unicode-256color
 URxvt.loginShell: false
@@ -6,55 +6,59 @@ URxvt.scrollBar: false
 URxvt.scrollstyle: plain
 URxvt.scrollTtyOutput: false
 URxvt.scrollTtyKeypress: true
-URxvt.secondaryScroll: false
+URxvt.secondaryScroll: true
 URxvt.iso14755: false
 URxvt.iso14755_52: false
 URxvt.jumpScroll: false
 
-URxvt.font:           xft:Liberation Mono:style=Regular:size=17:antialias=true:hinting=true,xft:Lilex Nerd Font Mono:size=14
-URxvt.boldFont:       xft:Liberation Mono:style=Bold:size=17:antialias=true:hinting=true,xft:Lilex Nerd Font Mono:size=14
-URxvt.italicFont:     xft:Liberation Mono:style=Italic:size=17:antialias=true:hinting=true,xft:Lilex Nerd Font Mono:size=14
-URxvt.boldItalicFont: xft:Liberation Mono:style=Bold Italic:size=17:antialias=true:hinting=true,xft:Lilex Nerd Font Mono:size=14
+! Fragment Mono everywhere (dwm bar, dmenu, urxvt). It has
+! no bold face; fontconfig emboldens it. Fallbacks, in order: DejaVu Sans Mono
+! for symbols such as ✳ ✔ ⚠, Noto Sans Symbols 2 / Noto Sans Symbols for ⏵ ⏺ ⎿,
+! Lilex Nerd Font Mono for icons.
+URxvt.font:           xft:Fragment Mono:size=18.5:antialias=true:hinting=true,xft:DejaVu Sans Mono:size=17,xft:Noto Sans Symbols 2:size=14,xft:Noto Sans Symbols:size=14,xft:Lilex Nerd Font Mono:size=15
+URxvt.boldFont:       xft:Fragment Mono:weight=bold:size=18.5:antialias=true:hinting=true,xft:DejaVu Sans Mono:size=17,xft:Noto Sans Symbols 2:size=14,xft:Noto Sans Symbols:size=14,xft:Lilex Nerd Font Mono:size=15
+URxvt.italicFont:     xft:Fragment Mono:slant=italic:size=18.5:antialias=true:hinting=true,xft:DejaVu Sans Mono:size=17,xft:Noto Sans Symbols 2:size=14,xft:Noto Sans Symbols:size=14,xft:Lilex Nerd Font Mono:size=15
+URxvt.boldItalicFont: xft:Fragment Mono:weight=bold:slant=italic:size=18.5:antialias=true:hinting=true,xft:DejaVu Sans Mono:size=17,xft:Noto Sans Symbols 2:size=14,xft:Noto Sans Symbols:size=14,xft:Lilex Nerd Font Mono:size=15
 
 URxvt.geometry: 90x25
 URxvt.internalBorder: 19
 URxvt.externalBorder: 0
 URxvt.background:  #000000
-URxvt.foreground:  #a0a0a0
+URxvt.foreground:  #d5d5d5
 URxvt.background.expr:
 
 URxvt.color0:      #000000
-URxvt.color8:      #383838
+URxvt.color8:      #3e3e3e
 
-URxvt.color1:      #505050
-URxvt.color9:      #787878
+URxvt.color1:      #595959
+URxvt.color9:      #858585
 
-URxvt.color2:      #686868
-URxvt.color10:     #909090
+URxvt.color2:      #737373
+URxvt.color10:     #a0a0a0
 
-URxvt.color3:      #808080
-URxvt.color11:     #b0b0b0
+URxvt.color3:      #8e8e8e
+URxvt.color11:     #c3c3c3
 
-URxvt.color4:      #585858
-URxvt.color12:     #989898
+URxvt.color4:      #626262
+URxvt.color12:     #a9a9a9
 
-URxvt.color5:      #707070
-URxvt.color13:     #a8a8a8
+URxvt.color5:      #7c7c7c
+URxvt.color13:     #bababa
 
-URxvt.color6:      #888888
-URxvt.color14:     #c0c0c0
+URxvt.color6:      #979797
+URxvt.color14:     #d5d5d5
 
-URxvt.color7:      #a0a0a0
-URxvt.color15:     #e0e0e0
+URxvt.color7:      #b2b2b2
+URxvt.color15:     #f0f0f0
 
-URxvt.cursorColor:  #a0a0a0
+URxvt.cursorColor:  #d5d5d5
 URxvt.cursorColor2: #000000
 URxvt.highlightColor: #202020
-URxvt.highlightTextColor: #e0e0e0
+URxvt.highlightTextColor: #a0a0a0
 
-URxvt.colorBD:      #e0e0e0
-URxvt.colorUL:      #c0c0c0
-URxvt.colorIT:      #b0b0b0
+URxvt.colorBD:      #f0f0f0
+URxvt.colorUL:      #d5d5d5
+URxvt.colorIT:      #c3c3c3
 
 URxvt.cursorBlink: false
 URxvt.cursorUnderline: false
@@ -72,3 +76,17 @@ URxvt.keysym.Control-BackSpace: \027
 URxvt.keysym.Control-Delete: \033[3;5~
 URxvt.keysym.Control-Left: \033[1;5D
 URxvt.keysym.Control-Right: \033[1;5C
+URxvt.keysym.Control-Up: \033[1;5A
+URxvt.keysym.Control-Down: \033[1;5B
+URxvt.keysym.Shift-Up: \033[1;2A
+URxvt.keysym.Shift-Down: \033[1;2B
+URxvt.keysym.Shift-Return: \033[13;2u
+URxvt.keysym.Shift-KP_Enter: \033[13;2u
+
+! nsxiv (default image viewer): black, eyes-ramp gray, Fragment Mono bar like dmenu
+Nsxiv.window.background: #000000
+Nsxiv.window.foreground: #a0a0a0
+Nsxiv.bar.background:    #000000
+Nsxiv.bar.foreground:    #a0a0a0
+Nsxiv.mark.foreground:   #c0c0c0
+Nsxiv.bar.font:          Fragment Mono:size=13
