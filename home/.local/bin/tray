@@ -1,0 +1,718 @@
+#!/usr/bin/env python3
+"""tray: Wi-Fi, Bluetooth and clipboard icons for the dwm tray.
+
+Each icon opens its own popup, drawn like the bar (popui.py):
+  Wi-Fi      the radio switch, nearby networks (click one to connect; a new
+             secured network asks for its password right there), rescan,
+             network settings
+  Bluetooth  the power switch, paired devices (click to connect or
+             disconnect; battery when the device reports it), pairing
+  Clipboard  the last copied texts (click one to copy it again), clear
+A plugged-in USB stick gets no icon: tray opens `gate` in a terminal, which
+asks the Linux password once per stick, mounts it read-only, scans it with
+`vet` and mounts it read-write only if nothing was found.
+
+It takes over the icons of nm-applet, blueman and clipit:
+- NetworkManager keeps the saved Wi-Fi passwords itself (psk-flags=0), so
+  nm-applet is not needed; libnm talks to NetworkManager directly.
+- blueman-applet keeps running for pairing, with its StatusIcon plugin off.
+- The clipboard history lives here as it did in clipit: 20 texts in
+  ~/.local/state/clips.json (mode 0600). When the app that owned the
+  clipboard exits, the last text is put back.
+
+Icons come from the DwmMono theme. Right-click any icon for Quit; the three
+icons go away together, nothing keeps running without them.
+
+    tray              run (a second copy exits)
+    tray --selftest   test the pure helpers
+"""
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+import warnings
+
+warnings.filterwarnings('ignore', category=DeprecationWarning)
+
+import gi  # noqa: E402
+
+gi.require_version('Gtk', '3.0')
+gi.require_version('Gdk', '3.0')
+gi.require_version('NM', '1.0')
+from gi.repository import Gdk, Gio, GLib, Gtk, NM  # noqa: E402
+
+from popui import Entry, Head, Item, Links, Note, Popup, Rule  # noqa: E402
+
+HOME = os.path.expanduser('~')
+CLIPS = os.path.join(HOME, '.local/state/clips.json')
+CLIPIT = os.path.join(HOME, '.local/share/clipit/history')
+CLIP_LIMIT, CLIP_MAX = 20, 65536
+
+# NM 802.11 AP flags (NM.80211ApFlags / NM.80211ApSecurityFlags)
+AP_PRIVACY = 0x1
+SEC_PSK, SEC_8021X, SEC_SAE, SEC_OWE = 0x100, 0x200, 0x400, 0x800
+
+
+# ---------------------------------------------------------------- helpers
+
+def key_mgmt(flags, wpa, rsn):
+    """What a new connection needs: None (open), 'wpa-psk', 'sae', 'owe',
+    'eap' (enterprise, set up in network settings) or 'wep'."""
+    sec = wpa | rsn
+    if sec & SEC_8021X:
+        return 'eap'
+    if sec & SEC_PSK:
+        return 'wpa-psk'
+    if sec & SEC_SAE:
+        return 'sae'
+    if sec & SEC_OWE:
+        return 'owe'
+    if flags & AP_PRIVACY:
+        return 'wep'
+    return None
+
+
+def signal_icon(enabled, strength):
+    if not enabled:
+        return 'nm-no-connection'
+    if strength is None:
+        return 'nm-signal-00'
+    for limit, name in ((80, '100'), (55, '75'), (30, '50'), (5, '25')):
+        if strength > limit:
+            return f'nm-signal-{name}'
+    return 'nm-signal-00'
+
+
+def ago(t, now=None):
+    s = max(0, int((now or time.time()) - t))
+    if s < 60:
+        return 'now'
+    if s < 3600:
+        return f'{s // 60} m'
+    if s < 86400:
+        return f'{s // 3600} h'
+    return f'{s // 86400} d'
+
+
+def one_line(s, n=200):
+    return ' '.join(s.split())[:n]
+
+
+def add_clip(items, text, now, limit=CLIP_LIMIT):
+    """newest first, no duplicates, at most limit"""
+    if not text or not text.strip() or len(text) > CLIP_MAX:
+        return items
+    return [[text, now]] + [i for i in items if i[0] != text][:limit - 1]
+
+
+def clipit_history(data):
+    """Texts from clipit's history file, newest first: a 68-byte header,
+    then per item two records of int32 size, int32 type, data: the text
+    (type 1) and its 4-byte "static" flag (type 2)."""
+    out, j = [], 68
+    while j + 8 <= len(data):
+        n = int.from_bytes(data[j:j + 4], 'little', signed=True)
+        if n <= 0 or j + 8 + n + 12 > len(data):
+            break
+        out.append(data[j + 8:j + 8 + n].decode('utf-8', 'replace').rstrip('\0'))
+        j += 8 + n + 12
+    return out
+
+
+def spawn(*argv):
+    try:
+        subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        pass
+
+
+def usb_stick(block, drive):
+    """True for a filesystem on a removable/USB drive that is not a system disk."""
+    if not block or not drive:
+        return False
+    if block.get('HintIgnore') or block.get('HintSystem'):
+        return False
+    if block.get('IdUsage') != 'filesystem':
+        return False
+    return bool(drive.get('Removable') or drive.get('ConnectionBus') == 'usb')
+
+
+def dev_path(raw):
+    """UDisks Block.Device / PreferredDevice ('ay', NUL-terminated) as a str."""
+    return bytes(raw or b'').rstrip(b'\0').decode(errors='replace')
+
+
+# ---------------------------------------------------------------- Wi-Fi
+
+class Wifi:
+    def __init__(self, changed):
+        self.changed = changed
+        self.nm = NM.Client.new(None)
+        self.dev = next((d for d in self.nm.get_devices()
+                         if d.get_device_type() == NM.DeviceType.WIFI), None)
+        self.busy = self.asking = None     # ssid being connected / asking a password
+        self.msg = ''
+        self.nm.connect('notify::wireless-enabled', self.on_change)
+        if self.dev:
+            for sig in ('notify::active-access-point', 'notify::state',
+                        'access-point-added', 'access-point-removed'):
+                self.dev.connect(sig, self.on_change)
+        GLib.timeout_add_seconds(3, self.tick)   # signal strength drifts
+
+    def on_change(self, *_):
+        self.changed()
+
+    def tick(self):
+        self.changed()
+        return True
+
+    def enabled(self):
+        return self.nm.wireless_get_enabled()
+
+    def active(self):
+        return self.dev.get_active_access_point() if self.dev else None
+
+    def icon(self):
+        ap = self.active()
+        return signal_icon(self.dev is not None and self.enabled(), ap.get_strength() if ap else None)
+
+    @staticmethod
+    def ssid(b):
+        return NM.utils_ssid_to_utf8(b.get_data()) if b else ''
+
+    def networks(self):
+        saved = {}
+        for c in self.nm.get_connections():
+            s = c.get_setting_wireless()
+            if s and s.get_ssid():
+                saved.setdefault(self.ssid(s.get_ssid()), c)
+        cur = self.active()
+        cur_name = self.ssid(cur.get_ssid()) if cur else None
+        cur_path = cur.get_path() if cur else None
+        nets = {}
+        for ap in self.dev.get_access_points() if self.dev else []:
+            name = self.ssid(ap.get_ssid())
+            if not name.strip():
+                continue
+            # one row per name: the access point in use, else the strongest
+            in_use, n = ap.get_path() == cur_path, nets.get(name)
+            if n and not in_use and (n['in_use'] or n['sig'] >= ap.get_strength()):
+                continue
+            nets[name] = {'ssid': name, 'sig': ap.get_strength(), 'ap': ap, 'in_use': in_use,
+                          'cur': name == cur_name,
+                          'mgmt': key_mgmt(ap.get_flags(), ap.get_wpa_flags(), ap.get_rsn_flags()),
+                          'saved': saved.get(name)}
+        return sorted(nets.values(), key=lambda n: (not n['cur'], -n['sig']))[:8]
+
+    # -- actions --
+    def set_enabled(self, on):
+        try:
+            self.nm.dbus_set_property(NM.DBUS_PATH, NM.DBUS_INTERFACE, 'WirelessEnabled',
+                                      GLib.Variant('b', on), -1, None, None, None)
+        except (AttributeError, TypeError):
+            self.nm.wireless_set_enabled(on)
+        self.msg = ''
+
+    def rescan(self):
+        if self.dev:
+            self.dev.request_scan_async(None, None, None)
+            self.msg = 'scanning'
+            GLib.timeout_add_seconds(5, self.clear_msg, 'scanning')
+
+    def clear_msg(self, which):
+        if self.msg == which:
+            self.msg = ''
+            self.changed()
+        return False
+
+    def connect(self, net, psk=None):
+        name, mgmt = net['ssid'], net['mgmt']
+        self.msg, self.asking = '', None
+        if net['cur']:
+            return
+        if net['saved']:
+            self.busy = name
+            self.nm.activate_connection_async(net['saved'], self.dev, None, None,
+                                              self.started, ('up', name))
+        elif mgmt in (None, 'owe'):
+            self.busy = name
+            self.nm.add_and_activate_connection_async(None, self.dev, net['ap'].get_path(), None,
+                                                      self.started, ('add', name))
+        elif mgmt in ('eap', 'wep'):
+            self.msg = f'{name}: set it up in network settings'
+            spawn('nm-connection-editor')
+        elif psk is None:
+            self.asking = name
+        else:
+            con = NM.SimpleConnection.new()
+            sec = NM.SettingWirelessSecurity.new()
+            sec.set_property('key-mgmt', mgmt)
+            sec.set_property('psk', psk)
+            con.add_setting(sec)
+            self.busy = name
+            self.nm.add_and_activate_connection_async(con, self.dev, net['ap'].get_path(), None,
+                                                      self.started, ('new', name))
+
+    def started(self, client, res, data):
+        how, name = data
+        try:
+            if how == 'up':
+                ac = client.activate_connection_finish(res)
+            else:
+                ac = client.add_and_activate_connection_finish(res)
+        except GLib.Error as e:
+            self.busy, self.msg = None, f'{name}: {e.message.split(":")[-1].strip()}'
+            self.changed()
+            return
+        ac.connect('state-changed', self.on_state, data)
+
+    def on_state(self, ac, state, _reason, data):
+        how, name = data
+        if state == NM.ActiveConnectionState.ACTIVATED:
+            self.busy, self.msg = None, ''
+        elif state == NM.ActiveConnectionState.DEACTIVATED:
+            self.busy = None
+            self.msg = f'{name}: wrong password?' if how == 'new' else f'{name}: could not connect'
+            con = ac.get_connection()
+            if how == 'new' and con:
+                con.delete_async(None, None, None)   # do not keep a profile with a bad password
+        else:
+            return
+        self.changed()
+
+
+# ---------------------------------------------------------------- Bluetooth
+
+class Bluetooth:
+    def __init__(self, changed):
+        self.changed = changed
+        self.om = None
+        self.busy = None        # device path being (dis)connected, or 'power'
+        self.msg = ''
+        Gio.DBusObjectManagerClient.new_for_bus(
+            Gio.BusType.SYSTEM, Gio.DBusObjectManagerClientFlags.NONE, 'org.bluez', '/',
+            cancellable=None, callback=self.ready, user_data=None)
+
+    def ready(self, _src, res, _data):
+        try:
+            self.om = Gio.DBusObjectManagerClient.new_for_bus_finish(res)
+        except GLib.Error:
+            return
+        for sig in ('object-added', 'object-removed', 'interface-added', 'interface-removed',
+                    'interface-proxy-properties-changed'):
+            self.om.connect(sig, lambda *_: self.on_change())
+        self.on_change()
+
+    def on_change(self):
+        if self.busy == 'power' and self.adapter():
+            a = self.adapter()
+            if not self.prop(a, 'Powered'):
+                self.set_prop(a, 'org.bluez.Adapter1', 'Powered', True)
+            else:
+                self.busy = None
+        self.changed()
+
+    @staticmethod
+    def prop(proxy, name, default=None):
+        v = proxy.get_cached_property(name) if proxy else None
+        return v.unpack() if v is not None else default
+
+    def ifaces(self, name):
+        return [o.get_interface(name) for o in (self.om.get_objects() if self.om else [])
+                if o.get_interface(name)]
+
+    def adapter(self):
+        a = self.ifaces('org.bluez.Adapter1')
+        return a[0] if a else None
+
+    def powered(self):
+        return bool(self.prop(self.adapter(), 'Powered', False))
+
+    def devices(self):
+        out = []
+        for d in self.ifaces('org.bluez.Device1'):
+            if not self.prop(d, 'Paired', False):
+                continue
+            path = d.get_object_path()
+            bat = self.om.get_interface(path, 'org.bluez.Battery1')
+            out.append({'path': path, 'proxy': d,
+                        'name': self.prop(d, 'Alias') or self.prop(d, 'Name') or path[-17:],
+                        'conn': bool(self.prop(d, 'Connected', False)),
+                        'battery': self.prop(bat, 'Percentage')})
+        return sorted(out, key=lambda d: (not d['conn'], d['name'].lower()))
+
+    def icon(self):
+        if not self.powered():
+            return 'blueman-disabled'
+        return 'blueman-active' if any(d['conn'] for d in self.devices()) else 'blueman-tray'
+
+    # -- actions --
+    def set_prop(self, proxy, iface, name, value):
+        proxy.call('org.freedesktop.DBus.Properties.Set',
+                   GLib.Variant('(ssv)', (iface, name, GLib.Variant('b', value))),
+                   Gio.DBusCallFlags.NONE, 5000, None, None, None)
+
+    def rfkill(self, how):
+        try:
+            r = subprocess.run(['rfkill', how, 'bluetooth'], capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return str(e)
+        return r.stderr.strip().splitlines()[-1] if r.returncode and r.stderr.strip() else ''
+
+    def set_power(self, on):
+        self.msg = ''
+        if on:
+            err = self.rfkill('unblock')
+            if err:
+                self.msg = err
+                return
+            self.busy = 'power'
+            self.on_change()                       # powers the adapter once it shows up
+            GLib.timeout_add_seconds(8, self.power_timeout)
+        else:
+            a = self.adapter()
+            if a:
+                self.set_prop(a, 'org.bluez.Adapter1', 'Powered', False)
+            self.msg = self.rfkill('block')          # keeps the radio off and saves power
+
+    def power_timeout(self):
+        if self.busy == 'power':
+            self.busy, self.msg = None, 'no Bluetooth adapter appeared'
+            self.changed()
+        return False
+
+    def toggle(self, dev):
+        self.busy, self.msg = dev['path'], ''
+        dev['proxy'].call('Disconnect' if dev['conn'] else 'Connect', None,
+                          Gio.DBusCallFlags.NONE, 30000, None, self.done, dev['name'])
+
+    def done(self, proxy, res, name):
+        try:
+            proxy.call_finish(res)
+        except GLib.Error as e:
+            self.msg = f'{name}: {e.message.split(":")[-1].strip()}'
+        self.busy = None
+        self.changed()
+
+
+# ---------------------------------------------------------------- clipboard
+
+class Clips:
+    def __init__(self, changed):
+        self.changed = changed
+        self.items = self.load()
+        if self.items and not os.path.exists(CLIPS):
+            self.save()                            # clipit's history, taken over once
+        self.cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        self.cb.connect('owner-change', self.on_owner)
+        self.cb.request_text(self.got)
+
+    @staticmethod
+    def load():
+        try:
+            with open(CLIPS) as f:
+                return [[str(t), float(w)] for t, w in json.load(f)][:CLIP_LIMIT]
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, TypeError):
+            return []
+        try:                                       # first run: take over clipit's history
+            with open(CLIPIT, 'rb') as f:
+                when = os.fstat(f.fileno()).st_mtime
+                items = []
+                for t in clipit_history(f.read()):
+                    items.append([t, when])
+                return [i for i in items if i[0].strip()][:CLIP_LIMIT]
+        except OSError:
+            return []
+
+    def save(self):
+        tmp = CLIPS + '.tmp'
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w') as f:
+            json.dump(self.items, f)
+        os.replace(tmp, CLIPS)
+
+    def on_owner(self, cb, ev):
+        if ev.reason in (Gdk.OwnerChange.DESTROY, Gdk.OwnerChange.CLOSE):
+            if self.items:                         # the copying app exited
+                cb.set_text(self.items[0][0], -1)
+            return
+        cb.request_text(self.got)
+
+    def got(self, _cb, text):
+        new = add_clip(self.items, text, time.time())
+        if new is not self.items:
+            self.items = new
+            self.save()
+            self.changed()
+
+    def copy(self, text):
+        self.cb.set_text(text, -1)
+
+    def clear(self):
+        self.items = []
+        self.save()
+
+
+# ---------------------------------------------------------------- app
+
+# ---------------------------------------------------------------- USB sticks
+
+UDISKS = 'org.freedesktop.UDisks2'
+GATE = os.path.expanduser('~/.local/bin/gate')
+
+
+class Usb:
+    """When a USB stick appears, open `gate` in a terminal: it asks the Linux
+    password once (polkit rule 49-gate.rules), mounts the stick read-only, lets
+    `vet` scan it and only then mounts it read-write. All filesystems of one
+    stick go to one gate (they appear within ~1 s of each other).
+    Sticks already plugged in when tray starts are left alone."""
+
+    SETTLE_MS = 1500
+
+    def __init__(self):
+        self.om, self.seen = None, set()
+        self.pending = {}               # drive object path -> ([devices], timer id)
+        Gio.DBusObjectManagerClient.new_for_bus(
+            Gio.BusType.SYSTEM, Gio.DBusObjectManagerClientFlags.NONE, UDISKS,
+            '/org/freedesktop/UDisks2', cancellable=None, callback=self.ready, user_data=None)
+
+    def ready(self, _src, res, _data):
+        try:
+            self.om = Gio.DBusObjectManagerClient.new_for_bus_finish(res)
+        except GLib.Error:
+            return
+        self.seen = {o.get_object_path() for o in self.om.get_objects()}
+        self.om.connect('object-added', lambda _om, obj: self.check(obj.get_object_path()))
+        self.om.connect('interface-added', lambda _om, obj, _i: self.check(obj.get_object_path()))
+        self.om.connect('object-removed', lambda _om, obj: self.seen.discard(obj.get_object_path()))
+
+    def props(self, path, iface):
+        obj = self.om.get_object(path) if path and path != '/' else None
+        i = obj.get_interface(f'{UDISKS}.{iface}') if obj else None
+        if not i:
+            return {}
+        return {k: i.get_cached_property(k).unpack() for k in i.get_cached_property_names()}
+
+    def check(self, path, retry=True):
+        if path in self.seen:
+            return False
+        fs = self.props(path, 'Filesystem')
+        block = self.props(path, 'Block')
+        if not fs or not block:
+            return False
+        drive = self.props(block.get('Drive'), 'Drive')
+        if not drive and retry:        # the drive object can arrive a moment later
+            GLib.timeout_add(800, self.check, path, False)
+            return False
+        if not usb_stick(block, drive):
+            return False
+        self.seen.add(path)
+        if not fs.get('MountPoints'):
+            devs, timer = self.pending.get(block['Drive'], ([], 0))
+            if timer:
+                GLib.source_remove(timer)
+            devs.append(dev_path(block.get('PreferredDevice') or block.get('Device')))
+            self.pending[block['Drive']] = (devs, GLib.timeout_add(
+                self.SETTLE_MS, self.open_gate, block['Drive']))
+        return False
+
+    def open_gate(self, drive):
+        devs, _timer = self.pending.pop(drive, ([], 0))
+        if devs:
+            spawn('urxvt', '-name', 'gate', '-title', 'gate', '-geometry', '92x30',
+                  '-e', GATE, *sorted(devs))
+        return False
+
+
+class Tray:
+    def __init__(self):
+        self.icons, self.names = {}, {}
+        for key, title in (('wifi', 'Wi-Fi'), ('bt', 'Bluetooth'), ('clip', 'Clipboard')):
+            ic = Gtk.StatusIcon()
+            ic.set_name(f'tray-{key}')
+            ic.set_title(title)
+            ic.set_has_tooltip(False)
+            ic.connect('popup-menu', self.menu)
+            self.icons[key] = ic
+        self.wifi = Wifi(self.refresh)
+        self.bt = Bluetooth(self.refresh)
+        self.clips = Clips(self.refresh)
+        self.usb = Usb()
+        self.pops = {
+            'wifi': Popup(self.icons['wifi'], self.wifi_rows, 360),
+            'bt': Popup(self.icons['bt'], self.bt_rows, 340),
+            'clip': Popup(self.icons['clip'], self.clip_rows, 400),
+        }
+        for key, ic in self.icons.items():
+            ic.connect('activate', lambda _i, k=key: self.open(k))
+        self.pops['wifi'].on_close = self.stop_asking
+        self.refresh()
+
+    def open(self, key):
+        pop = self.pops[key]
+        if not pop.visible and key == 'wifi' and self.wifi.enabled():
+            self.wifi.rescan()                     # the list fills in while it is open
+        pop.toggle()
+
+    def refresh(self):
+        for key, name in (('wifi', self.wifi.icon()), ('bt', self.bt.icon()),
+                          ('clip', 'clipit-trayicon')):
+            if self.names.get(key) != name:
+                self.icons[key].set_from_icon_name(name)
+                self.names[key] = name
+        for p in self.pops.values() if hasattr(self, 'pops') else ():
+            p.update()
+
+    def menu(self, icon, button, time_):
+        m = Gtk.Menu()
+        q = Gtk.MenuItem(label='Quit tray')
+        q.connect('activate', lambda *_: Gtk.main_quit())
+        m.append(q)
+        m.show_all()
+        m.popup(None, None, Gtk.StatusIcon.position_menu, icon, button, time_)
+        self._menu = m
+
+    # -- Wi-Fi --
+    def stop_asking(self):
+        self.wifi.asking = None
+
+    def wifi_rows(self):
+        w = self.wifi
+        on = w.dev is not None and w.enabled()
+        rows = [Head('Wi-Fi', 'turn off' if on else '', lambda: w.set_enabled(False)), Rule()]
+        pop = self.pops['wifi'] if hasattr(self, 'pops') else None
+        if w.dev is None:
+            rows.append(Note('No Wi-Fi device.'))
+        elif not on:
+            rows.append(Item('Turn Wi-Fi on', key='wifi-on', bright=True,
+                             on_click=lambda: w.set_enabled(True)))
+        else:
+            nets = w.networks()
+            if not nets:
+                rows.append(Note('No networks found yet.'))
+            for n in nets:
+                right = ('connecting' if w.busy == n['ssid'] else
+                         ('connected  ' if n['cur'] else '') + ('open  ' if not n['mgmt'] else '')
+                         + f"{n['sig']}%")
+                rows.append(Item(n['ssid'], right, key=('net', n['ssid']), bright=n['cur'],
+                                 on_click=lambda n=n: self.pick(n)))
+                if w.asking == n['ssid']:
+                    rows.append(Entry('password'))
+                    if pop and not pop.entry:
+                        pop.ask(lambda pw, n=n: w.connect(n, pw), self.stop_asking)
+        if w.msg:
+            rows.append(Note(w.msg))
+        rows += [Rule(), Links(('rescan', w.rescan),
+                               ('network settings', lambda: (spawn('nm-connection-editor'),
+                                                             self.pops['wifi'].close())))]
+        return rows
+
+    def pick(self, net):
+        self.pops['wifi'].entry = None
+        self.wifi.connect(net)
+
+    # -- Bluetooth --
+    def bt_rows(self):
+        b = self.bt
+        on = b.powered()
+        rows = [Head('Bluetooth', 'turn off' if on else '', lambda: b.set_power(False)), Rule()]
+        if b.busy == 'power':
+            rows.append(Note('Turning on...'))
+        elif not on:
+            rows.append(Item('Turn Bluetooth on', key='bt-on', bright=True,
+                             on_click=lambda: b.set_power(True)))
+        else:
+            devs = b.devices()
+            if not devs:
+                rows.append(Note('No paired devices.'))
+            for d in devs:
+                if b.busy == d['path']:
+                    right = 'disconnecting' if d['conn'] else 'connecting'
+                elif d['conn']:
+                    right = 'connected' + (f"  {d['battery']}%" if d['battery'] is not None else '')
+                else:
+                    right = ''
+                rows.append(Item(d['name'], right, key=('bt', d['path']), bright=d['conn'],
+                                 on_click=lambda d=d: b.toggle(d)))
+        if b.msg:
+            rows.append(Note(b.msg))
+        rows += [Rule(), Links(('pair a new device', lambda: (spawn('blueman-manager'),
+                                                              self.pops['bt'].close())))]
+        return rows
+
+    # -- clipboard --
+    def clip_rows(self):
+        c = self.clips
+        rows = [Head('Clipboard', 'clear' if c.items else '', c.clear), Rule()]
+        if not c.items:
+            rows.append(Note('Nothing copied yet.'))
+        now = time.time()
+        for i, (t, when) in enumerate(c.items[:8]):
+            rows.append(Item(one_line(t), ago(when, now), key=('clip', i), bright=i == 0,
+                             on_click=lambda t=t: (c.copy(t), self.pops['clip'].close())))
+        if len(c.items) > 8:
+            rows.append(Note(f'{len(c.items) - 8} older'))
+        return rows
+
+
+def selftest():
+    ok = 0
+    tests = [
+        ('open', key_mgmt(0, 0, 0) is None),
+        ('wpa2', key_mgmt(AP_PRIVACY, 0, SEC_PSK) == 'wpa-psk'),
+        ('wpa3', key_mgmt(AP_PRIVACY, 0, SEC_SAE) == 'sae'),
+        ('enterprise', key_mgmt(AP_PRIVACY, 0, SEC_8021X | SEC_PSK) == 'eap'),
+        ('wep', key_mgmt(AP_PRIVACY, 0, 0) == 'wep'),
+        ('icon off', signal_icon(False, 90) == 'nm-no-connection'),
+        ('icon none', signal_icon(True, None) == 'nm-signal-00'),
+        ('icon 79', signal_icon(True, 79) == 'nm-signal-75'),
+        ('icon 81', signal_icon(True, 81) == 'nm-signal-100'),
+        ('ago', [ago(100, 130), ago(100, 400), ago(0, 7300), ago(0, 200000)] == ['now', '5 m', '2 h', '2 d']),
+        ('one line', one_line('a\n  b\tc') == 'a b c'),
+        ('clip dedupe', add_clip([['x', 1], ['y', 2]], 'y', 3) == [['y', 3], ['x', 1]]),
+        ('clip blank', add_clip([['x', 1]], '  \n', 3) == [['x', 1]]),
+        ('clip limit', len(add_clip([[str(i), i] for i in range(20)], 'new', 30)) == 20),
+        ('clipit file', clipit_history(
+            b'\xff' * 68 + b''.join(len(t).to_bytes(4, 'little') + b'\1\0\0\0' + t
+                                    + b'\4\0\0\0\2\0\0\0\0\0\0\0' for t in (b'abc', b'de'))
+            + bytes(8)) == ['abc', 'de']),
+        ('usb stick', usb_stick({'IdUsage': 'filesystem'}, {'Removable': True})),
+        ('usb bus', usb_stick({'IdUsage': 'filesystem'}, {'ConnectionBus': 'usb'})),
+        ('usb system', not usb_stick({'IdUsage': 'filesystem', 'HintSystem': True}, {'Removable': True})),
+        ('usb ignore', not usb_stick({'IdUsage': 'filesystem', 'HintIgnore': True}, {'Removable': True})),
+        ('usb no fs', not usb_stick({'IdUsage': 'other'}, {'Removable': True})),
+        ('usb nvme', not usb_stick({'IdUsage': 'filesystem'}, {'ConnectionBus': ''})),
+        ('usb no drive', not usb_stick({'IdUsage': 'filesystem'}, {})),
+        ('dev path', dev_path(b'/dev/sdb1\0') == '/dev/sdb1'),
+    ]
+    for name, good in tests:
+        ok += bool(good)
+        print('pass' if good else 'FAIL', name)
+    print(f'{ok}/{len(tests)} passed')
+    return 0 if ok == len(tests) else 1
+
+
+def main():
+    if sys.argv[1:] == ['--selftest']:
+        return selftest()
+    lock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        lock.bind(f'\0tray-{os.getuid()}')
+    except OSError:
+        return 0                                   # already running
+    Tray()
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, Gtk.main_quit)
+    Gtk.main()
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

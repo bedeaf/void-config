@@ -1,0 +1,3 @@
+#!/bin/sh
+# ClamAV signature update for vet (gate's USB scan); run daily by snooze-daily.
+exec freshclam --quiet --no-warnings

@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+"""gate - mount a USB stick only after the Linux password, and only after vet
+has looked at it.
+
+    gate /dev/sdb1 [/dev/sdb2 ...]      all filesystems of one stick
+
+`tray` opens this in a small terminal when a stick is plugged in.
+
+1. The password is asked once for the whole stick. gate runs polkit's text
+   agent in its own process; PAM checks the password, gate never sees it.
+   /etc/polkit-1/rules.d/49-gate.rules makes the password mandatory for every
+   removable mount (AUTH_SELF_KEEP). polkit keeps the authorization only for
+   this process (and siblings on the same terminal), so gate can mount the
+   other partitions and remount read-write without asking again. Nothing
+   else can mount a stick without the password.
+2. Every partition is mounted read-only and noexec, and `vet` scans it.
+3. Nothing found: remounted read-write as usual. Something found: you pick
+   (keep read-only / read-write anyway / eject).
+4. The kept authorization is revoked when gate ends.
+Ctrl+C at the password: nothing is mounted.
+"""
+import os
+import signal
+import subprocess
+import sys
+import time
+
+import gi
+
+gi.require_version('Polkit', '1.0')
+gi.require_version('PolkitAgent', '1.0')
+from gi.repository import Gio, GLib, Polkit, PolkitAgent  # noqa: E402
+
+UD = 'org.freedesktop.UDisks2'
+MANAGER = '/org/freedesktop/UDisks2/Manager'
+SAFE = 'ro,noexec,nosuid,nodev'
+MOUNT_ACTION = 'org.freedesktop.udisks2.filesystem-mount'
+VET = os.path.expanduser('~/.local/bin/vet')
+TRIES = 3
+
+
+class Udisks:
+    def __init__(self):
+        self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+
+    def call(self, path, iface, method, args):
+        return self.bus.call_sync(UD, path, f'{UD}.{iface}', method, args, None,
+                                  Gio.DBusCallFlags.ALLOW_INTERACTIVE_AUTHORIZATION,
+                                  -1, None).unpack()
+
+    def prop(self, path, iface, name):
+        (v,) = self.bus.call_sync(UD, path, 'org.freedesktop.DBus.Properties', 'Get',
+                                  GLib.Variant('(ss)', (f'{UD}.{iface}', name)), None,
+                                  Gio.DBusCallFlags.NONE, -1, None).unpack()
+        return v
+
+    def resolve(self, dev):
+        (paths,) = self.call(MANAGER, 'Manager', 'ResolveDevice', GLib.Variant(
+            '(a{sv}a{sv})', ({'path': GLib.Variant('s', dev)}, {})))
+        return paths[0] if paths else None
+
+    def mounts(self, obj):
+        return [bytes(m).rstrip(b'\0').decode(errors='replace')
+                for m in self.prop(obj, 'Filesystem', 'MountPoints')]
+
+    def mount(self, obj, options=''):
+        opts = {'options': GLib.Variant('s', options)} if options else {}
+        (where,) = self.call(obj, 'Filesystem', 'Mount', GLib.Variant('(a{sv})', (opts,)))
+        return where
+
+    def unmount(self, obj):
+        self.call(obj, 'Filesystem', 'Unmount', GLib.Variant('(a{sv})', ({},)))
+
+    def power_off(self, obj):
+        drive = self.prop(obj, 'Block', 'Drive')
+        if drive and drive != '/':
+            self.call(drive, 'Drive', 'PowerOff', GLib.Variant('(a{sv})', ({},)))
+
+
+def dbus_error(e):
+    """('NotAuthorizedCanObtain', short message) from a udisks GLib.Error."""
+    name = Gio.DBusError.get_remote_error(e) or ''
+    msg = Gio.DBusError.strip_remote_error(e) or e.message
+    return name.rsplit('.', 1)[-1], msg
+
+
+def lsblk(dev, cols):
+    try:
+        return subprocess.run(['lsblk', '-dno', cols, dev], capture_output=True, text=True,
+                              timeout=5).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return ''
+
+
+def me():
+    return Polkit.UnixProcess.new_for_owner(os.getpid(), 0, os.getuid())
+
+
+def rule_state():
+    """'open' when mounting needs no password (49-gate.rules missing)."""
+    try:
+        auth = Polkit.Authority.get_sync(None)
+        r = auth.check_authorization_sync(me(), MOUNT_ACTION, None,
+                                          Polkit.CheckAuthorizationFlags.NONE, None)
+        return 'open' if r.get_is_authorized() else 'password'
+    except GLib.Error:
+        return 'unknown'
+
+
+def start_agent():
+    """polkit text agent for this process only, in its own thread."""
+    try:
+        listener = PolkitAgent.TextListener.new(None)
+        listener.register(PolkitAgent.RegisterFlags.RUN_IN_THREAD, me(),
+                          "/org/freedesktop/PolicyKit1/AuthenticationAgent", None)
+        return listener
+    except GLib.Error as e:
+        print(f'   cannot ask for the password here: {e.message}')
+        return None
+
+
+def revoke():
+    """Drop the kept udisks authorizations of this session."""
+    try:
+        auth = Polkit.Authority.get_sync(None)
+        session = Polkit.UnixSession.new_for_process_sync(os.getpid(), None)
+        if session is None:
+            return
+        for t in auth.enumerate_temporary_authorizations_sync(session, None):
+            if t.get_action_id().startswith('org.freedesktop.udisks2.'):
+                auth.revoke_temporary_authorization_by_id_sync(t.get_id(), None)
+    except GLib.Error:
+        pass
+
+
+def notify(title, body):
+    try:
+        subprocess.Popen(['notify-send', '-u', 'critical', '-a', 'gate', title, body],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except OSError:
+        pass
+
+
+def mount_all(ud, devs):
+    """Mount every partition read-only; [(dev, obj, where, mounted_by_us)]."""
+    done, asked = [], False
+    for dev in devs:
+        try:
+            obj = ud.resolve(dev)
+            cur = ud.mounts(obj) if obj else []
+        except GLib.Error as e:
+            print(f'   {dev}: {dbus_error(e)[1]}')
+            continue
+        if not obj:
+            print(f'   {dev}: udisks does not know it')
+            continue
+        if cur:
+            print(f'   {dev} is already mounted at {cur[0]}')
+            done.append((dev, obj, cur[0], False))
+            continue
+        for _ in range(TRIES):
+            if not asked:
+                print('   mounting read-only for the scan; your Linux password:', flush=True)
+                asked = True
+            try:
+                done.append((dev, obj, ud.mount(obj, SAFE), True))
+                break
+            except GLib.Error as e:
+                name, msg = dbus_error(e)
+                if name == 'NotAuthorizedCanObtain':
+                    print('   wrong password', flush=True)
+                    continue
+                if name.startswith('NotAuthorized'):
+                    print('   no password given: nothing more is mounted')
+                    return done
+                print(f'   {dev}: {msg}')
+                break
+        else:
+            print('   too many wrong passwords: nothing more is mounted')
+            return done
+    return done
+
+
+def remount(ud, mounted, options):
+    for dev, obj, _where, ours in mounted:
+        if not ours:
+            continue
+        try:
+            ud.unmount(obj)
+            where = ud.mount(obj, options)
+            print(f'   {os.path.basename(dev)}  ready at {where}'
+                  + ('' if options else '  (read-write)'))
+        except GLib.Error as e:
+            print(f'   {dev}: {dbus_error(e)[1]}')
+
+
+def eject(ud, mounted):
+    for _dev, obj, _where, ours in mounted:
+        if ours:
+            try:
+                ud.unmount(obj)
+            except GLib.Error as e:
+                print(f'   {dbus_error(e)[1]}')
+    try:
+        ud.power_off(mounted[0][1])
+        print('   ejected: you can pull the stick out')
+    except GLib.Error as e:
+        print(f'   unmounted, but power-off failed: {dbus_error(e)[1]}')
+
+
+def choose(ud, mounted, level):
+    label = lsblk(mounted[0][0], 'LABEL') or os.path.basename(mounted[0][0])
+    if level == 2:
+        notify(f'USB {label}: dangerous files', 'kept read-only, see the gate window')
+    elif level == 1:
+        notify(f'USB {label}: check the findings', 'kept read-only, see the gate window')
+    else:
+        print('   the scan did not finish')
+    print('\n   Enter  keep it read-only (files open, nothing on it runs or changes)'
+          '\n   w      mount read-write anyway'
+          '\n   e      eject the stick')
+    try:
+        answer = input('   > ').strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        answer = ''
+    if answer == 'w':
+        remount(ud, mounted, '')
+    elif answer == 'e':
+        eject(ud, mounted)
+    else:
+        for dev, _obj, where, _ours in mounted:
+            print(f'   {os.path.basename(dev)}  read-only at {where}')
+
+
+def main(devs):
+    if not devs or devs[0] in ('-h', '--help'):
+        print(__doc__)
+        return 0
+    disk = '/dev/' + (lsblk(devs[0], 'PKNAME') or os.path.basename(devs[0]))
+    print(f"\n  USB  {' '.join(lsblk(disk, 'VENDOR,MODEL,SIZE').split())}")
+    for dev in devs:
+        print(f"       {' '.join(lsblk(dev, 'NAME,FSTYPE,LABEL,SIZE').split())}")
+    print()
+    if rule_state() == 'open':
+        print('   WARNING: 49-gate.rules is not installed, so no password is asked.'
+              '\n   Run install-gate.sh with doas.\n')
+    ud = Udisks()
+    agent = start_agent()  # noqa: F841  (must stay alive while gate runs)
+    try:
+        # Ctrl+C at the password must stop at once, not after polkit's timeout.
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+        mounted = mount_all(ud, devs)
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        if not mounted:
+            input('\n   not mounted. Enter closes. ')
+            return 1
+        print()
+        # vet runs as a child: polkit does not let it reuse gate's authorization.
+        try:
+            level = subprocess.run([VET, '--dev', disk] + [m[2] for m in mounted]).returncode
+        except KeyboardInterrupt:
+            level = 3
+        except OSError as e:
+            print(f'   vet failed: {e}')
+            level = 3
+        print()
+        if level == 0:
+            remount(ud, mounted, '')
+            time.sleep(3)
+        else:
+            choose(ud, mounted, level)
+            time.sleep(1)
+        return 0
+    finally:
+        revoke()
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(130)
